@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SightWatch — N×N RTSP Surveillance Grid with Fall Guard AI</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+</head>
+<body>
+  <div class="app-container">
+    <!-- Header -->
+    <header class="app-header">
+      <div class="brand">
+        <div class="brand-logo">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M23 7l-7 5 7 5V7z" />
+            <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
+          </svg>
+        </div>
+        <div class="brand-info">
+          <h1>SightWatch</h1>
+          <span class="subtext">RTSP Grid + Fall Guard AI</span>
+        </div>
+      </div>
+
+      <!-- Quick Controls -->
+      <div class="header-controls">
+        <!-- Fall Guard Global Toggle -->
+        <button id="toggleGlobalAiBtn" class="btn btn-ai" title="Toggle Fall Guard AI for all cameras">
+          <span class="ai-icon">🧠</span>
+          <span id="globalAiLabel">Fall Guard: OFF</span>
+        </button>
+
+        <!-- Alerts Drawer Toggle Button with Counter -->
+        <button id="alertsDrawerBtn" class="btn btn-alerts" title="View Fall Alerts History">
+          <span class="bell-icon">🔔</span>
+          <span>Alerts</span>
+          <span id="alertsBadge" class="alerts-badge">0</span>
+        </button>
+
+        <!-- Audio Mute/Unmute Toggle -->
+        <button id="toggleAudioBtn" class="btn btn-icon" title="Toggle Alert Chime Sound">
+          <span id="audioIcon">🔊</span>
+        </button>
+
+        <!-- Quick Test Alert Button -->
+        <button id="testAlertBtn" class="btn btn-secondary btn-sm" title="Simulate a Fall Alert to test screen notifications">
+          🧪 Test Alert
+        </button>
+
+        <!-- Grid Dimension Selector -->
+        <div class="control-group">
+          <label>Grid:</label>
+          <div class="btn-group" id="gridButtons">
+            <button class="btn btn-sm" data-n="1">1×1</button>
+            <button class="btn btn-sm active" data-n="2">2×2</button>
+            <button class="btn btn-sm" data-n="3">3×3</button>
+            <button class="btn btn-sm" data-n="4">4×4</button>
+          </div>
+        </div>
+
+        <!-- Resolution Selector -->
+        <div class="control-group">
+          <label>Res:</label>
+          <select id="resolutionSelect" class="select-input">
+            <option value="480">480p (480×270) — Fast</option>
+            <option value="640" selected>640p (640×360) — Balanced</option>
+            <option value="960">960p (960×540) — Crisp</option>
+            <option value="1280">1280p (1280×720) — High Res</option>
+            <option value="2688">Original (2688×1520)</option>
+          </select>
+        </div>
+
+        <!-- Add Stream Button -->
+        <button id="addCameraBtn" class="btn btn-primary">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="12" y1="5" x2="12" y2="19" />
+            <line x1="5" y1="12" x2="19" y2="12" />
+          </svg>
+          Add Stream
+        </button>
+
+        <button id="fullscreenAllBtn" class="btn btn-icon" title="Toggle Fullscreen Grid">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Status Bar -->
+    <section class="status-bar">
+      <div class="status-item">
+        <span class="status-dot online"></span>
+        <span id="activeCamCount">0 Cameras Active</span>
+      </div>
+      <div class="status-item">
+        <span class="metric-label">AI Engine:</span>
+        <span class="metric-value">OpenVINO FP16 (Quantized)</span>
+      </div>
+      <div class="status-item">
+        <span class="metric-label">Alert Sensitivity:</span>
+        <span class="metric-value">Drop > 0.4 | Angle > 70°</span>
+      </div>
+      <div class="status-item right">
+        <span class="metric-label">Grid Mode:</span>
+        <span id="gridLabel" class="metric-value">2×2 (4 Slots)</span>
+      </div>
+    </section>
+
+    <!-- Floating Live Alert Toast Container -->
+    <div id="toastContainer" class="toast-container"></div>
+
+    <!-- Main Grid Viewport -->
+    <main class="grid-viewport" id="gridContainer" data-grid="2">
+      <!-- Camera cells will be injected by app.js -->
+    </main>
+  </div>
+
+  <!-- Slide-out Alerts History Drawer -->
+  <aside id="alertsDrawer" class="alerts-drawer">
+    <div class="drawer-header">
+      <div class="drawer-title">
+        <span>🚨 Fall Detections & Alerts</span>
+      </div>
+      <div class="drawer-actions">
+        <button id="clearAlertsBtn" class="btn btn-sm btn-secondary">Clear</button>
+        <button id="closeDrawerBtn" class="modal-close">&times;</button>
+      </div>
+    </div>
+    <div id="alertsList" class="drawer-content">
+      <div class="empty-alerts">No fall events detected yet.</div>
+    </div>
+  </aside>
+
+  <!-- Add / Edit Camera Modal -->
+  <div class="modal-overlay" id="cameraModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modalTitle">Add RTSP Stream</h3>
+        <button class="modal-close" id="modalCloseBtn">&times;</button>
+      </div>
+      <form id="cameraForm">
+        <input type="hidden" id="cameraIdInput">
+        <div class="form-group">
+          <label for="cameraNameInput">Camera Name</label>
+          <input type="text" id="cameraNameInput" placeholder="e.g. Living Room / Hallway" required>
+        </div>
+        <div class="form-group">
+          <label for="cameraUrlInput">RTSP URL / Video Source</label>
+          <input type="text" id="cameraUrlInput" placeholder="rtsps://user:pass@host:7001/uuid?stream=1 or C:\path\video.mp4" required>
+          <div class="form-hint">
+            Supports <code>rtsps://</code>, <code>rtsp://</code>, <code>test:1</code>, or a local video path (<code>video:...</code>).
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="cameraVideoFileInput">Or Upload Static Video File (.mp4, .avi, .mov, .mkv)</label>
+          <input type="file" id="cameraVideoFileInput" accept="video/*">
+          <div class="form-hint" id="uploadVideoStatus"></div>
+        </div>
+        <div class="form-group checkbox-group">
+          <label class="checkbox-label">
+            <input type="checkbox" id="cameraFallGuardInput">
+            <span>Enable Fall Guard AI on this camera</span>
+          </label>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" id="modalCancelBtn">Cancel</button>
+          <button type="button" class="btn btn-secondary" id="useTestFeedBtn">Use Test Feed</button>
+          <button type="submit" class="btn btn-primary">Save Camera</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

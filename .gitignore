@@ -1,0 +1,55 @@
+# Secrets and Environment
+.env
+*.env
+!.env.example
+config/cameras.json
+config/*.tmp
+
+# Runtime Data, Uploads & Outputs
+uploads/
+output/
+logs/
+*.log
+*.db
+*.sqlite3
+
+# AI Models & Weights
+models/
+*.pt
+*.onnx
+*.engine
+
+tests/
+
+# Archives & Debug Dumps
+*.zip
+kernel.errors.txt
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+.Python
+env/
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node & Frontend
+node_modules/
+.vite/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

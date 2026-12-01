@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SightWatch — N×N RTSP Surveillance Grid</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+</head>
+<body>
+  <div class="app-container">
+    <!-- Header -->
+    <header class="app-header">
+      <div class="brand">
+        <div class="brand-logo">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M23 7l-7 5 7 5V7z" />
+            <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
+          </svg>
+        </div>
+        <div class="brand-info">
+          <h1>SightWatch</h1>
+          <span class="subtext">RTSP Multi-Stream Grid</span>
+        </div>
+      </div>
+
+      <!-- Quick Controls -->
+      <div class="header-controls">
+        <!-- Grid Dimension Selector -->
+        <div class="control-group">
+          <label>Grid:</label>
+          <div class="btn-group" id="gridButtons">
+            <button class="btn btn-sm" data-n="1">1×1</button>
+            <button class="btn btn-sm active" data-n="2">2×2</button>
+            <button class="btn btn-sm" data-n="3">3×3</button>
+            <button class="btn btn-sm" data-n="4">4×4</button>
+          </div>
+        </div>
+
+        <!-- Resolution Selector -->
+        <div class="control-group">
+          <label>Target Res:</label>
+          <select id="resolutionSelect" class="select-input">
+            <option value="480">480p (480×271) — Max FPS</option>
+            <option value="640" selected>640p (640×362) — Balanced</option>
+            <option value="960">960p (960×543) — Crisp</option>
+            <option value="1280">1280p (1280×724) — High Res</option>
+            <option value="2688">Original (2688×1520)</option>
+          </select>
+        </div>
+
+        <!-- Action Buttons -->
+        <button id="addCameraBtn" class="btn btn-primary">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="12" y1="5" x2="12" y2="19" />
+            <line x1="5" y1="12" x2="19" y2="12" />
+          </svg>
+          Add Stream
+        </button>
+
+        <button id="fullscreenAllBtn" class="btn btn-icon" title="Toggle Fullscreen Grid">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Status Bar -->
+    <section class="status-bar">
+      <div class="status-item">
+        <span class="status-dot online"></span>
+        <span id="activeCamCount">0 Cameras Active</span>
+      </div>
+      <div class="status-item">
+        <span class="metric-label">Aspect Ratio:</span>
+        <span class="metric-value">16:9 Preserved</span>
+      </div>
+      <div class="status-item">
+        <span class="metric-label">Latency Buffer:</span>
+        <span class="metric-value">nobuffer (1 frame)</span>
+      </div>
+      <div class="status-item right">
+        <span class="metric-label">Grid Mode:</span>
+        <span id="gridLabel" class="metric-value">2×2 (4 Slots)</span>
+      </div>
+    </section>
+
+    <!-- Main Grid Viewport -->
+    <main class="grid-viewport" id="gridContainer" data-grid="2">
+      <!-- Camera cells will be injected by app.js -->
+    </main>
+  </div>
+
+  <!-- Add / Edit Camera Modal -->
+  <div class="modal-overlay" id="cameraModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modalTitle">Add RTSP Stream</h3>
+        <button class="modal-close" id="modalCloseBtn">&times;</button>
+      </div>
+      <form id="cameraForm">
+        <input type="hidden" id="cameraIdInput">
+        <div class="form-group">
+          <label for="cameraNameInput">Camera Name</label>
+          <input type="text" id="cameraNameInput" placeholder="e.g. Front Gate / Warehouse 1" required>
+        </div>
+        <div class="form-group">
+          <label for="cameraUrlInput">RTSP URL</label>
+          <input type="text" id="cameraUrlInput" placeholder="rtsp://user:pass@192.168.1.100:554/stream" required>
+          <div class="form-hint">
+            Tip: You can enter <code>test:1</code>, <code>test:2</code>, etc. to simulate high-res 2688×1520 feeds.
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" id="modalCancelBtn">Cancel</button>
+          <button type="button" class="btn btn-secondary" id="useTestFeedBtn">Use Test Feed</button>
+          <button type="submit" class="btn btn-primary">Save Camera</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
