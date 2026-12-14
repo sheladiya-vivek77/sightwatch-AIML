@@ -76,6 +76,8 @@ class CameraPayload(BaseModel):
     url: str
     target_width: Optional[int] = None
     fall_guard_enabled: Optional[bool] = None
+    vandalism_enabled: Optional[bool] = None
+    smoking_enabled: Optional[bool] = None
 
 
 class PlaybackPayload(BaseModel):
@@ -134,6 +136,8 @@ def save_camera(payload: CameraPayload):
         url=url_stripped,
         target_width=payload.target_width,
         fall_guard_enabled=payload.fall_guard_enabled,
+        vandalism_enabled=payload.vandalism_enabled,
+        smoking_enabled=payload.smoking_enabled,
     )
     return {"status": "ok", "camera": cam.get_info()}
 
@@ -191,6 +195,64 @@ def toggle_camera_fall_guard(cam_id: str, payload: FallGuardTogglePayload):
 
     fleet.set_camera_fall_guard(cam_id, payload.enabled)
     return {"status": "ok", "camera_id": cam_id, "fall_guard_enabled": payload.enabled}
+
+
+@app.post("/api/cameras/{cam_id}/vandalism")
+def toggle_camera_vandalism(cam_id: str, payload: FallGuardTogglePayload):
+    cam = fleet.get_camera(cam_id)
+    if not cam:
+        raise HTTPException(status_code=404, detail="Camera not found")
+    fleet.set_camera_vandalism(cam_id, payload.enabled)
+    return {"status": "ok", "camera_id": cam_id, "vandalism_enabled": payload.enabled}
+
+
+@app.post("/api/cameras/{cam_id}/smoking")
+def toggle_camera_smoking(cam_id: str, payload: FallGuardTogglePayload):
+    cam = fleet.get_camera(cam_id)
+    if not cam:
+        raise HTTPException(status_code=404, detail="Camera not found")
+    fleet.set_camera_smoking(cam_id, payload.enabled)
+    return {"status": "ok", "camera_id": cam_id, "smoking_enabled": payload.enabled}
+
+
+@app.post("/api/smoking/filter_alert")
+async def smoking_filter_alert(request: Request, filename: Optional[str] = None, path: Optional[str] = None):
+    """
+    Smoking alert filter (report: zero-shot >= 0.85 keeps ~91% of real alerts, removes ~51% of false ones).
+    Either POST the alert clip as the raw request body with ?filename=clip.mp4,
+    or pass ?path=<local video path> for a file already on this machine.
+    Returns {zs, combo, keep_alert, smoking, ...}.
+    """
+    from smoking_guard.engine import score_clip
+
+    tmp = None
+    if path:
+        p = Path(path.strip().strip('"'))
+        if not p.is_absolute():
+            p = ROOT_DIR / p
+        if not p.is_file() or p.suffix.lower() not in ALLOWED_VIDEO_EXTS:
+            raise HTTPException(status_code=400, detail=f"Video not found or unsupported: {path}")
+        video = p
+    else:
+        ext = Path(filename or "alert.mp4").suffix.lower()
+        if ext not in ALLOWED_VIDEO_EXTS:
+            raise HTTPException(status_code=400, detail=f"Unsupported video format '{ext}'")
+        tmp = UPLOAD_DIR / f"alert_{uuid.uuid4().hex[:8]}{ext}"
+        size = 0
+        with open(tmp, "wb") as f:
+            async for chunk in request.stream():
+                size += len(chunk)
+                f.write(chunk)
+        if size == 0:
+            tmp.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="Empty upload. Send the clip as the request body or use ?path=")
+        video = tmp
+    try:
+        result = await asyncio.get_running_loop().run_in_executor(None, score_clip, str(video))
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+    return {"status": "ok", "video": video.name, "decision": "KEEP" if result["keep_alert"] else "DROP", **result}
 
 
 @app.post("/api/cameras/{cam_id}/calibration")

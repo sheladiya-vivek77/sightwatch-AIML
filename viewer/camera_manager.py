@@ -12,6 +12,8 @@ import numpy as np
 
 from fall_guard.calibration import CubeCalibration
 from fall_guard.engine import CameraFallProcessor
+from vandalism_guard.engine import CameraVandalismProcessor
+from smoking_guard.engine import CameraSmokingProcessor
 
 # Global FFmpeg settings for low latency & TLS certificate handling
 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
@@ -57,6 +59,8 @@ class CameraStream:
         fall_guard_enabled: bool = False,
         calibration: Optional[dict] = None,
         on_fall_alert: Optional[Callable[[dict], None]] = None,
+        vandalism_enabled: bool = False,
+        smoking_enabled: bool = False,
     ):
         self.camera_id = camera_id
         self.name = name
@@ -86,6 +90,22 @@ class CameraStream:
         if fall_guard_enabled:
             self.fall_guard.set_enabled(True)
 
+        # Vandalism Guard (VideoMAE clip classifier, own thread, shared model)
+        self.vandalism = CameraVandalismProcessor(
+            camera_id=self.camera_id,
+            on_alert_callback=self._handle_fall_alert,
+        )
+        if vandalism_enabled:
+            self.vandalism.set_enabled(True)
+
+        # Smoking Guard (YOLO11s person crops + SigLIP, own thread, shared model)
+        self.smoking = CameraSmokingProcessor(
+            camera_id=self.camera_id,
+            on_alert_callback=self._handle_fall_alert,
+        )
+        if smoking_enabled:
+            self.smoking.set_enabled(True)
+
         # Threading & frame notification
         self._stop_event = threading.Event()
         self._frame_lock = threading.Lock()
@@ -108,6 +128,34 @@ class CameraStream:
 
     def set_fall_guard(self, enabled: bool):
         self.fall_guard.set_enabled(enabled)
+
+    def set_vandalism(self, enabled: bool):
+        self.vandalism.set_enabled(enabled)
+
+    def set_smoking(self, enabled: bool):
+        self.smoking.set_enabled(enabled)
+
+    def _run_ai(self, frame: np.ndarray, ts: float, raw: Optional[np.ndarray] = None) -> np.ndarray:
+        """Submit a frame to the enabled AI processors (non-blocking) and return the annotated frame.
+        `raw` is the full-resolution frame; smoking detection crops people from it."""
+        if self.fall_guard.enabled:
+            self.fall_guard.submit_frame(frame, ts)
+        if self.vandalism.enabled:
+            self.vandalism.submit_frame(frame, ts)
+        if self.smoking.enabled:
+            self.smoking.submit_frame(raw if raw is not None else frame, ts)
+        return self._annotate(frame)
+
+    def _annotate(self, frame: np.ndarray) -> np.ndarray:
+        out = self.vandalism.annotate_frame(self.fall_guard.annotate_frame(frame))
+        return self.smoking.annotate_frame(out)
+
+    def _reset_ai_state(self):
+        self.fall_guard.detector.states.clear()
+        with self.fall_guard._annot_lock:
+            self.fall_guard._latest_annotations = None
+        self.vandalism.reset()
+        self.smoking.reset()
 
     def set_calibration(self, cal_data: Optional[dict]):
         cfg = CubeCalibration.from_dict(cal_data) if cal_data else None
@@ -174,6 +222,8 @@ class CameraStream:
                 pass
             self._cap = None
         self.fall_guard.stop()
+        self.vandalism.stop()
+        self.smoking.stop()
         with self._new_frame_cond:
             self._new_frame_cond.notify_all()
         if self._worker_thread and self._worker_thread.is_alive():
@@ -214,6 +264,8 @@ class CameraStream:
             "calibration": self.fall_guard.get_calibration_dict(),
             "is_video_file": self.is_video_file(),
             "paused": self.paused,
+            **self.vandalism.get_info(),
+            **self.smoking.get_info(),
         }
 
     def get_latest_jpeg(self) -> bytes:
@@ -302,10 +354,8 @@ class CameraStream:
                 # Aspect-ratio downscale
                 scaled_frame = self._downscale_preserve_aspect(raw_frame)
 
-                # Submit to Fall Guard asynchronously (non-blocking)
-                if self.fall_guard.enabled:
-                    self.fall_guard.submit_frame(scaled_frame, now_ts)
-                display_frame = self.fall_guard.annotate_frame(scaled_frame)
+                # Submit to AI processors asynchronously (non-blocking)
+                display_frame = self._run_ai(scaled_frame, now_ts, raw=raw_frame)
 
                 jpeg_bytes = self._encode_jpeg(display_frame)
 
@@ -416,13 +466,11 @@ class CameraStream:
                 if self._restart_requested:
                     self._restart_requested = False
                     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                    self.fall_guard.detector.states.clear()
-                    with self.fall_guard._annot_lock:
-                        self.fall_guard._latest_annotations = None
+                    self._reset_ai_state()
 
                 if self.paused and last_raw is not None:
                     scaled = self._downscale_preserve_aspect(last_raw)
-                    display_frame = self.fall_guard.annotate_frame(scaled)
+                    display_frame = self._annotate(scaled)
                     jpeg_bytes = self._encode_jpeg(display_frame)
                     with self._frame_lock:
                         self._latest_jpeg = jpeg_bytes
@@ -436,9 +484,7 @@ class CameraStream:
                 if not ret or raw_frame is None:
                     # Seamless loop back to start
                     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                    self.fall_guard.detector.states.clear()
-                    with self.fall_guard._annot_lock:
-                        self.fall_guard._latest_annotations = None
+                    self._reset_ai_state()
                     ret, raw_frame = cap.read()
                     if not ret or raw_frame is None:
                         break
@@ -449,9 +495,7 @@ class CameraStream:
                 now_ts = time.time()
 
                 scaled = self._downscale_preserve_aspect(raw_frame)
-                if self.fall_guard.enabled:
-                    self.fall_guard.submit_frame(scaled, now_ts)
-                display_frame = self.fall_guard.annotate_frame(scaled)
+                display_frame = self._run_ai(scaled, now_ts, raw=raw_frame)
 
                 jpeg_bytes = self._encode_jpeg(display_frame)
 
@@ -504,9 +548,7 @@ class CameraStream:
             scaled = self._downscale_preserve_aspect(frame)
 
             now_ts = time.time()
-            if self.fall_guard.enabled:
-                self.fall_guard.submit_frame(scaled, now_ts)
-            display_frame = self.fall_guard.annotate_frame(scaled)
+            display_frame = self._run_ai(scaled, now_ts)
 
             jpeg_bytes = self._encode_jpeg(display_frame)
 
@@ -576,6 +618,8 @@ class CameraFleetManager:
                             fall_guard_enabled=item.get("fall_guard_enabled", self.grid_settings.get("fall_guard_global", False)),
                             calibration=item.get("calibration"),
                             on_fall_alert=self.on_camera_fall_alert,
+                            vandalism_enabled=item.get("vandalism_enabled", False),
+                            smoking_enabled=item.get("smoking_enabled", False),
                         )
                         self.cameras[item["id"]] = cam
                         cam.start()
@@ -619,6 +663,8 @@ class CameraFleetManager:
                         "target_width": cam.target_width,
                         "fall_guard_enabled": cam.fall_guard.enabled,
                         "calibration": cam.fall_guard.get_calibration_dict(),
+                        "vandalism_enabled": cam.vandalism.enabled,
+                        "smoking_enabled": cam.smoking.enabled,
                     }
                     for cam in self.cameras.values()
                 ],
@@ -638,6 +684,8 @@ class CameraFleetManager:
         url: str,
         target_width: Optional[int] = None,
         fall_guard_enabled: Optional[bool] = None,
+        vandalism_enabled: Optional[bool] = None,
+        smoking_enabled: Optional[bool] = None,
     ) -> CameraStream:
         cam_id = camera_id if camera_id else f"cam_{uuid.uuid4().hex[:8]}"
         width = target_width or self.grid_settings["target_width"]
@@ -649,9 +697,17 @@ class CameraFleetManager:
 
         with self._lock:
             existing_cal = None
+            existing_vandal = False
+            existing_smoke = False
             if cam_id in self.cameras:
                 existing_cal = self.cameras[cam_id].fall_guard.get_calibration_dict()
+                existing_vandal = self.cameras[cam_id].vandalism.enabled
+                existing_smoke = self.cameras[cam_id].smoking.enabled
                 self.cameras[cam_id].stop()
+            if vandalism_enabled is None:
+                vandalism_enabled = existing_vandal
+            if smoking_enabled is None:
+                smoking_enabled = existing_smoke
 
             cam = CameraStream(
                 camera_id=cam_id,
@@ -661,6 +717,8 @@ class CameraFleetManager:
                 fall_guard_enabled=fg_enabled,
                 calibration=existing_cal,
                 on_fall_alert=self.on_camera_fall_alert,
+                vandalism_enabled=vandalism_enabled,
+                smoking_enabled=smoking_enabled,
             )
             self.cameras[cam_id] = cam
             cam.start()
@@ -708,6 +766,20 @@ class CameraFleetManager:
                 cam.set_fall_guard(enabled)
         self.save_config()
 
+    def set_camera_vandalism(self, camera_id: str, enabled: bool):
+        with self._lock:
+            cam = self.cameras.get(camera_id)
+            if cam:
+                cam.set_vandalism(enabled)
+        self.save_config()
+
+    def set_camera_smoking(self, camera_id: str, enabled: bool):
+        with self._lock:
+            cam = self.cameras.get(camera_id)
+            if cam:
+                cam.set_smoking(enabled)
+        self.save_config()
+
     def set_camera_calibration(self, camera_id: str, cal_data: Optional[dict]):
         with self._lock:
             cam = self.cameras.get(camera_id)
@@ -721,6 +793,8 @@ class CameraFleetManager:
             for cam in list(self.cameras.values()):
                 cam._stop_event.set()
                 cam.fall_guard._stop_event.set()
+                cam.vandalism.stop()
+                cam.smoking.stop()
                 with cam._new_frame_cond:
                     cam._new_frame_cond.notify_all()
                 if cam._cap:

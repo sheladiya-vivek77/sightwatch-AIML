@@ -46,6 +46,8 @@ const cameraIdInput = document.getElementById("cameraIdInput");
 const cameraNameInput = document.getElementById("cameraNameInput");
 const cameraUrlInput = document.getElementById("cameraUrlInput");
 const cameraFallGuardInput = document.getElementById("cameraFallGuardInput");
+const cameraVandalismInput = document.getElementById("cameraVandalismInput");
+const cameraSmokingInput = document.getElementById("cameraSmokingInput");
 const cameraVideoFileInput = document.getElementById("cameraVideoFileInput");
 const uploadVideoStatus = document.getElementById("uploadVideoStatus");
 const modalCloseBtn = document.getElementById("modalCloseBtn");
@@ -164,6 +166,8 @@ function createCameraCard(cam, slotNumber) {
   const origRes = cam.original_resolution !== "N/A" ? cam.original_resolution : "2688x1520";
   const scaledRes = cam.scaled_resolution !== "N/A" ? cam.scaled_resolution : `${cam.target_width}p`;
   const aiActiveClass = cam.fall_guard_enabled ? "active" : "";
+  const vandalActiveClass = cam.vandalism_enabled ? "active" : "";
+  const smokeActiveClass = cam.smoking_enabled ? "active" : "";
   const isCalibrated = !!(cam.calibration && cam.calibration.enabled);
   const cubeBtnClass = (isCalibrated ? "calibrated " : "") + (activeCalEditors.has(cam.id) ? "active" : "");
 
@@ -188,6 +192,12 @@ function createCameraCard(cam, slotNumber) {
         </button>
         <button class="btn-card-action btn-ai-card ${aiActiveClass}" id="btn-ai-${cam.id}" title="Toggle Fall Guard AI for this camera" onclick="toggleCameraAi('${cam.id}')">
           🧠
+        </button>
+        <button class="btn-card-action btn-ai-card ${vandalActiveClass}" id="btn-vandal-${cam.id}" title="Toggle Vandalism AI for this camera" onclick="toggleCameraVandalism('${cam.id}')">
+          🛡️
+        </button>
+        <button class="btn-card-action btn-ai-card ${smokeActiveClass}" id="btn-smoke-${cam.id}" title="Toggle Smoking AI for this camera" onclick="toggleCameraSmoking('${cam.id}')">
+          🚬
         </button>
         <button class="btn-card-action" title="Edit Camera" onclick="openEditModal('${cam.id}')">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -351,7 +361,11 @@ function handleIncomingFallAlert(alert) {
 
   const isWarning = alert.severity === "warning" || alert.kind === "possible_fall";
   const alertClass = isWarning ? "alert-possible" : "alert-fall";
-  const labelText = isWarning ? `⚠️ POSSIBLE FALL (Track #${alert.track_id})` : `🚨 CONFIRMED FALL (Track #${alert.track_id})`;
+  const labelText = alert.kind === "vandalism"
+    ? `🚨 VANDALISM SUSPECTED (p=${((alert.details || {}).smoothed_p ?? 0).toFixed(2)})`
+    : alert.kind === "smoking"
+    ? `🚬 SMOKING DETECTED (score ${((alert.details || {}).combo ?? 0).toFixed(2)})`
+    : isWarning ? `⚠️ POSSIBLE FALL (Track #${alert.track_id})` : `🚨 CONFIRMED FALL (Track #${alert.track_id})`;
 
   if (card) {
     card.classList.remove("alert-fall", "alert-possible");
@@ -391,7 +405,10 @@ function createAlertToast(alert) {
   const dropStr = d.onset_drop ? `${Math.round(d.onset_drop * 100)}%` : "-";
   const stayDown = d.stay_down_s ? `${d.stay_down_s}s` : "0s";
 
-  const kindLabel = alert.kind === "possible_fall" ? "POSSIBLE FALL" :
+  const isSmoke = alert.kind === "smoking";
+  const isVandal = alert.kind === "vandalism" || isSmoke;
+  const kindLabel = isSmoke ? "SMOKING" : isVandal ? "VANDALISM" :
+                    alert.kind === "possible_fall" ? "POSSIBLE FALL" :
                     alert.kind === "fall_confirmed" ? "CONFIRMED FALL" :
                     alert.kind.replace("_", " ").toUpperCase();
 
@@ -401,12 +418,21 @@ function createAlertToast(alert) {
       <span class="toast-time">${timeStr}</span>
     </div>
     <div class="toast-title">
-      🚨 ${escapeHtml(alert.camera_name || alert.camera_id)} (Track #${alert.track_id})
+      🚨 ${escapeHtml(alert.camera_name || alert.camera_id)}${isVandal ? "" : ` (Track #${alert.track_id})`}
     </div>
     <div class="toast-meta">
+      ${isSmoke ? `
+      <span>Combined: <b>${(d.combo ?? 0).toFixed(2)}</b></span>
+      <span>Zero-shot: <b>${(d.zero_shot ?? 0).toFixed(2)}</b></span>
+      <span>Threshold: <b>${d.threshold ?? "-"}</b></span>
+      ` : isVandal ? `
+      <span>P(vandalism): <b>${(d.smoothed_p ?? 0).toFixed(2)}</b></span>
+      <span>Threshold: <b>${d.threshold ?? "-"}</b></span>
+      ` : `
       <span>Angle: <b>${angleStr}</b></span>
       <span>Drop: <b>${dropStr}</b></span>
       <span>Down: <b>${stayDown}</b></span>
+      `}
       <span>Status: <b>${alert.severity.toUpperCase()}</b></span>
     </div>
     <div class="toast-actions">
@@ -437,7 +463,7 @@ function updateAlertsUI() {
   }
 
   if (count === 0) {
-    alertsList.innerHTML = '<div class="empty-alerts">No fall events detected yet.</div>';
+    alertsList.innerHTML = '<div class="empty-alerts">No fall, vandalism or smoking events detected yet.</div>';
     return;
   }
 
@@ -457,10 +483,14 @@ function updateAlertsUI() {
         <span class="toast-time">${a.time_str || ""}</span>
       </div>
       <div class="drawer-item-title">
-        ${escapeHtml(a.camera_name || a.camera_id)} — Track #${a.track_id}
+        ${escapeHtml(a.camera_name || a.camera_id)}${a.kind === "vandalism" || a.kind === "smoking" ? "" : ` — Track #${a.track_id}`}
       </div>
       <div class="drawer-item-details">
-        Angle: ${angleStr} | Drop: ${dropStr} | Severity: ${a.severity}
+        ${a.kind === "smoking"
+          ? `Combined: ${(d.combo ?? 0).toFixed(2)} | Zero-shot: ${(d.zero_shot ?? 0).toFixed(2)} | Threshold: ${d.threshold ?? "-"}`
+          : a.kind === "vandalism"
+          ? `P(vandalism): ${(d.smoothed_p ?? 0).toFixed(2)} | Threshold: ${d.threshold ?? "-"} | Severity: ${a.severity}`
+          : `Angle: ${angleStr} | Drop: ${dropStr} | Severity: ${a.severity}`}
       </div>
     `;
     item.onclick = () => focusCamera(a.camera_id);
@@ -514,6 +544,44 @@ window.toggleCameraAi = async function (camId) {
     updateCardAiBadge(camId, newState);
   } catch (err) {
     alert("Failed to toggle Fall Guard for camera.");
+  }
+};
+
+window.toggleCameraVandalism = async function (camId) {
+  const cam = cameras.find((c) => c.id === camId);
+  if (!cam) return;
+  const newState = !cam.vandalism_enabled;
+  try {
+    const res = await fetch(`/api/cameras/${camId}/vandalism`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: newState }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    cam.vandalism_enabled = newState;
+    const btn = document.getElementById(`btn-vandal-${camId}`);
+    if (btn) btn.classList.toggle("active", newState);
+  } catch (err) {
+    alert("Failed to toggle Vandalism AI for camera.");
+  }
+};
+
+window.toggleCameraSmoking = async function (camId) {
+  const cam = cameras.find((c) => c.id === camId);
+  if (!cam) return;
+  const newState = !cam.smoking_enabled;
+  try {
+    const res = await fetch(`/api/cameras/${camId}/smoking`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: newState }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    cam.smoking_enabled = newState;
+    const btn = document.getElementById(`btn-smoke-${camId}`);
+    if (btn) btn.classList.toggle("active", newState);
+  } catch (err) {
+    alert("Failed to toggle Smoking AI for camera.");
   }
 };
 
@@ -582,6 +650,8 @@ function openAddModal(suggestedSlot) {
   cameraNameInput.value = `Camera ${suggestedSlot || cameras.length + 1}`;
   cameraUrlInput.value = "";
   cameraFallGuardInput.checked = globalFallGuard;
+  cameraVandalismInput.checked = false;
+  cameraSmokingInput.checked = false;
   if (cameraVideoFileInput) cameraVideoFileInput.value = "";
   if (uploadVideoStatus) uploadVideoStatus.textContent = "";
   cameraModal.classList.add("active");
@@ -596,6 +666,8 @@ window.openEditModal = function (camId) {
   cameraNameInput.value = cam.name;
   cameraUrlInput.value = cam.raw_url || cam.url;
   cameraFallGuardInput.checked = !!cam.fall_guard_enabled;
+  cameraVandalismInput.checked = !!cam.vandalism_enabled;
+  cameraSmokingInput.checked = !!cam.smoking_enabled;
   if (cameraVideoFileInput) cameraVideoFileInput.value = "";
   if (uploadVideoStatus) uploadVideoStatus.textContent = "";
   cameraModal.classList.add("active");
@@ -754,6 +826,8 @@ function setupEventListeners() {
       url: url,
       target_width: parseInt(resolutionSelect.value, 10),
       fall_guard_enabled: cameraFallGuardInput.checked,
+      vandalism_enabled: cameraVandalismInput.checked,
+      smoking_enabled: cameraSmokingInput.checked,
     };
 
     try {
