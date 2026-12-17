@@ -13,12 +13,16 @@ Pipeline (identical to the notebook's `score_clip`):
   5. Frame score = the most smoking-looking person. One frame every 2 s.
      Clip / live score = 2-frame rolling mean of the frame scores.
 
-Report's recommended operating points:
-  - Standalone detector : combined score  >= 0.75  (74% caught, 76% precision, 5% normal flagged)
-  - Alert filter        : zero-shot score >= 0.85  keep the alert, else drop it
-                          (keeps 91% of real analytic alerts, removes 51% of false ones)
+Thresholds come from the newest bundle's config.json in models/smoking_crop_v*/ (env vars override):
+  - v1.1 (current): detector combined >= 0.74, alert filter zero-shot >= 0.65
+                    (tuned on the Linden Houses unseen-site test, 15 Dec 2026)
+  - v1.0          : 0.75 / 0.85 (the 14 Dec accuracy report)
 If the trained classifier file is missing, the detector falls back to zero-shot only at 0.95
 (the report's best-F1 zero-shot threshold).
+
+With a GPU worker connected (gpu_worker/, e.g. on Google Colab) steps 1-4 run there on a JPEG of the
+full-resolution frame; scores, thresholds and alerts stay here. The CPU models are loaded only if
+the worker is unreachable (and the fallback is on).
 """
 from __future__ import annotations
 
@@ -40,7 +44,10 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 def _default_model_dir() -> Path:
     """Newest versioned bundle (notebook section 7: classifier.joblib + config.json), else the old v1 file."""
     m = ROOT_DIR / "models"
-    bundles = sorted(m.glob("smoking_crop_v*/config.json"), key=lambda p: p.parent.name)
+    import re
+    # version-aware: v1.10 sorts after v1.9
+    bundles = sorted(m.glob("smoking_crop_v*/config.json"),
+                     key=lambda p: [int(x) for x in re.findall(r"\d+", p.parent.name)])
     return bundles[-1].parent if bundles else m / "smoking_crop_v1"
 
 
@@ -71,6 +78,11 @@ ZS_FILTER = float(os.getenv("SMOKING_FILTER_THRESHOLD") or _THR[1])
 ZS_ONLY_DETECT = 0.95    # fallback detector threshold when the trained classifier is missing
 ALERT_COOLDOWN_S = float(os.getenv("SMOKING_COOLDOWN_S", "60"))
 FLAG_HOLD_S = 5.0
+# Full-resolution frame sent to the GPU worker every EVERY_S. On 1080p frames q85 is ~516 KB
+# (q90 ~633 KB) and moved the frame score by at most 0.011 vs the raw frame (q90: 0.017, q95: 0.038):
+# compression noise is below the score's own frame-to-frame jitter at all of these settings.
+REMOTE_JPEG_QUALITY = 85
+REMOTE_TIMEOUT_S = 60.0    # see vandalism_guard: waiting beats resending to a slow worker
 
 POS = ["a security camera photo of a person smoking a cigarette",
        "a person holding a lit cigarette to their mouth",
@@ -146,7 +158,9 @@ class SmokingModel:
 
     @classmethod
     def get(cls) -> "SmokingModel":
-        with cls._instance_lock:
+        from runtime_tuning import MODEL_LOAD_LOCK  # one model load at a time, process-wide
+
+        with MODEL_LOAD_LOCK, cls._instance_lock:
             if cls._instance is None:
                 cls._instance = cls()
             return cls._instance
@@ -156,6 +170,9 @@ class SmokingModel:
         from ultralytics import YOLO
         from transformers import AutoModel, AutoProcessor
 
+        from runtime_tuning import configure_torch
+
+        configure_torch(torch)
         self.torch = torch
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.dtype = torch.float16 if self.device == "cuda" else torch.float32
@@ -220,6 +237,21 @@ class SmokingModel:
             people.append({"box": [float(v) for v in b], "zs": float(zs[i]), "clf": c,
                            "combo": float(zs[i]) if c is None else (float(zs[i]) + c) / 2})
         return people
+
+
+_bundle_warned = False
+
+
+def _remote_threshold(gpu) -> float:
+    """SmokingModel.detect_threshold for the worker's copy of the model (it may lack the classifier)."""
+    global _bundle_warned
+    info = gpu.worker_info("smoke")
+    bundle = info.get("bundle")
+    if bundle and bundle != MODEL_DIR.name and not _bundle_warned:
+        _bundle_warned = True
+        log.warning("The GPU server scores smoking with bundle %s but this PC has %s: run "
+                    "`python -m gpu_worker.pack` and upload the new zip.", bundle, MODEL_DIR.name)
+    return COMBO_DETECT if info.get("classifier", True) else ZS_ONLY_DETECT
 
 
 def frame_scores(people: List[Dict]):
@@ -299,9 +331,12 @@ class CameraSmokingProcessor:
         self.on_alert_callback = on_alert_callback
         self.enabled = False
         self.is_running = False
-        self.status = "off"
+        self.status = "off"            # off | loading | ready | waiting (for the GPU worker) | error
         self.error: Optional[str] = None
         self.threshold = COMBO_DETECT
+        self.backend: Optional[str] = None   # where frames are scored: "gpu" (worker) | "cpu"
+        self.gpu_ms = 0.0                    # model time on the worker (last_infer_ms adds the network)
+        self._warned_ts = 0.0
 
         self._in_queue: queue.Queue = queue.Queue(maxsize=1)
         self._last_sample_ts = 0.0
@@ -310,6 +345,7 @@ class CameraSmokingProcessor:
         self.zs = 0.0
         self.combo = 0.0
         self.last_infer_ms = 0.0
+        self.version = 0               # bumped on every state change (drives overlay pushes)
         self._people: List[Dict] = []
         self._people_wh = (1, 1)
         self._people_ts = 0.0
@@ -334,6 +370,7 @@ class CameraSmokingProcessor:
 
     def set_enabled(self, enabled: bool):
         self.enabled = enabled
+        self.version += 1
         if enabled:
             self.start()
         else:
@@ -345,6 +382,7 @@ class CameraSmokingProcessor:
             self.zs = self.combo = 0.0
             self._people = []
             self._last_hit_ts = 0.0
+        self.version += 1
 
     def get_info(self) -> dict:
         return {
@@ -355,9 +393,43 @@ class CameraSmokingProcessor:
             "smoking_zs": round(self.zs, 3),
             "smoking_threshold": self.threshold,
             "smoking_infer_ms": round(self.last_infer_ms),
+            "smoking_backend": self.backend if self.enabled else None,
+        }
+
+    def _box_hold_s(self) -> float:
+        # keep boxes until the next result (CPU scoring can take several seconds per frame)
+        return max(EVERY_S * 2.5, 2.5 * self.last_infer_ms / 1000)
+
+    def people_visible(self) -> bool:
+        return bool(self._people) and time.time() - self._people_ts < self._box_hold_s()
+
+    def get_overlay(self) -> Optional[dict]:
+        """Compact state + person boxes in normalised coordinates for the web UI."""
+        if not self.enabled:
+            return None
+        with self._lock:
+            people = list(self._people) if time.time() - self._people_ts < self._box_hold_s() else []
+            rw, rh = self._people_wh
+        fx, fy = 1.0 / max(1, rw), 1.0 / max(1, rh)
+        return {
+            "st": self.status,
+            "c": round(self.combo, 3),
+            "z": round(self.zs, 3),
+            "thr": self.threshold,
+            "flag": self.is_flagged(),
+            "ms": round(self.last_infer_ms),
+            "err": self.error,
+            "be": self.backend,
+            "people": [{"b": [round(float(p["box"][0]) * fx, 4), round(float(p["box"][1]) * fy, 4),
+                              round(float(p["box"][2]) * fx, 4), round(float(p["box"][3]) * fy, 4)],
+                        "c": round(float(p["combo"]), 3)} for p in people],
         }
 
     # ---------- camera thread side ----------
+    def accepts(self, ts: float) -> bool:
+        """Would submit_frame() take this frame? (lets the camera skip work otherwise)"""
+        return self.enabled and self.is_running and ts - self._last_sample_ts >= EVERY_S
+
     def submit_frame(self, frame_bgr: np.ndarray, ts: float):
         """Pass the FULL-resolution frame: cigarettes are only a few pixels wide."""
         if not self.enabled or not self.is_running or ts - self._last_sample_ts < EVERY_S:
@@ -372,8 +444,18 @@ class CameraSmokingProcessor:
         except queue.Full:
             pass
 
+    def _flag_hold_s(self) -> float:
+        # A new score arrives every max(EVERY_S, inference time) seconds, and CPU scoring can
+        # take several seconds per person: hold the flag past that gap or the banner blinks.
+        return max(FLAG_HOLD_S, 1.5 * max(EVERY_S, self.last_infer_ms / 1000) + 1.0)
+
     def is_flagged(self) -> bool:
-        return self.enabled and (time.time() - self._last_hit_ts) < FLAG_HOLD_S
+        """Up while the latest score is over the threshold (until the next score is due), and
+        for at least FLAG_HOLD_S after the last hit so a short hit is still seen."""
+        if not self.enabled:
+            return False
+        hold = self._flag_hold_s() if self.combo >= self.threshold else FLAG_HOLD_S
+        return time.time() - self._last_hit_ts < hold
 
     def annotate_frame(self, frame: np.ndarray) -> np.ndarray:
         if not self.enabled:
@@ -385,8 +467,7 @@ class CameraSmokingProcessor:
 
         # Person boxes from the last scored frame (kept for a few seconds)
         with self._lock:
-            # keep boxes until the next result (CPU scoring can take several seconds per frame)
-            hold = max(EVERY_S * 2.5, 2.5 * self.last_infer_ms / 1000)
+            hold = self._box_hold_s()
             people = list(self._people) if time.time() - self._people_ts < hold else []
             rw, rh = self._people_wh
         sx, sy = w / rw, h / rh
@@ -407,6 +488,8 @@ class CameraSmokingProcessor:
             text, color, bg = f"Smoking AI  {self.combo:.2f}", (200, 200, 200), (20, 20, 20)
         elif self.status == "loading":
             text, color, bg = "Smoking AI  loading model...", (11, 158, 245), (20, 20, 20)
+        elif self.status == "waiting":
+            text, color, bg = "Smoking AI  waiting for GPU server...", (11, 158, 245), (20, 20, 20)
         elif self.status == "error":
             text, color, bg = "Smoking AI  ERROR (see logs)", (60, 60, 255), (20, 20, 20)
         else:
@@ -420,28 +503,66 @@ class CameraSmokingProcessor:
         return out
 
     # ---------- inference thread ----------
-    def _worker_loop(self):
-        self.status = "loading"
-        try:
-            model = SmokingModel.get()
-        except Exception as e:
-            self.status, self.error = "error", str(e)
-            log.exception("[%s] smoking model failed to load", self.camera_id)
-            self.is_running = False
-            return
-        self.threshold = model.detect_threshold
-        self.status, self.error = "ready", None
+    def _set_status(self, status: str, error: Optional[str] = None):
+        if status != self.status or error != self.error:
+            self.status, self.error = status, error
+            self.version += 1
 
+    def _worker_loop(self):
+        from gpu_worker.client import WorkerError, WorkerUnavailable, gpu
+        from gpu_worker.protocol import encode_jpeg
+
+        local: Optional[SmokingModel] = None       # this PC's models: loaded only when they are needed
+        local_error: Optional[str] = None
+        self._set_status("loading")
         while not self._stop_event.is_set():
+            if not self.enabled:
+                self._stop_event.wait(0.5)
+                continue
+            be = gpu.choose("smoke", local_ready=local is not None)
+            if be == "cpu" and local is None:
+                if local_error is None:
+                    self._set_status("loading")
+                    try:
+                        local = SmokingModel.get()
+                    except Exception as e:
+                        log.exception("[%s] smoking model failed to load", self.camera_id)
+                        local_error = str(e)
+                        if not gpu.configured:      # nothing else to run on
+                            self._set_status("error", local_error)
+                            self.is_running = False
+                            return
+                    continue                        # decide again: the worker may be back by now
+                be = None
+            if be is None:
+                self._set_status("waiting", local_error)
+            else:
+                self.backend = be
+                self.threshold = local.detect_threshold if be == "cpu" else _remote_threshold(gpu)
+                self._set_status("ready")
+
             try:
                 frame, ts = self._in_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
-            if not self.enabled:
+            if not self.enabled or be is None:
                 continue
             t0 = time.time()
             try:
-                people = model.score_frame(frame)
+                if be == "gpu":
+                    res = gpu.call("smoke", [encode_jpeg(frame, REMOTE_JPEG_QUALITY)],
+                                   timeout=REMOTE_TIMEOUT_S)
+                    people = res.get("people") or []
+                    self.gpu_ms = float(res.get("ms") or 0.0)
+                else:
+                    people = local.score_frame(frame)
+                    self.gpu_ms = 0.0
+            except (WorkerUnavailable, WorkerError) as e:
+                now = time.time()
+                if now - self._warned_ts >= 30:
+                    self._warned_ts = now
+                    log.warning("[%s] smoking check on the GPU server failed: %s", self.camera_id, e)
+                continue
             except Exception:
                 log.exception("[%s] smoking inference failed", self.camera_id)
                 self._stop_event.wait(1.0)
@@ -454,6 +575,7 @@ class CameraSmokingProcessor:
                 self._zs_hist.append(z); self._cb_hist.append(c)
                 self.zs = float(np.mean(self._zs_hist))
                 self.combo = float(np.mean(self._cb_hist))
+            self.version += 1
             if self.combo >= self.threshold:
                 self._on_hit(frame, people)
 

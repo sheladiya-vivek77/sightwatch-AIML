@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0a0d12">
+  <title>SightWatch</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Cpath d='M7 16s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6z' fill='none' stroke='white' stroke-width='2'/%3E%3Ccircle cx='16' cy='16' r='2.6' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/ui/css/app.css">
+  <link rel="modulepreload" href="/ui/js/main.js">
+  <link rel="modulepreload" href="/ui/js/video/stream-client.js">
+  <link rel="modulepreload" href="/ui/js/ui/grid.js">
+  <link rel="modulepreload" href="/ui/js/ui/tile.js">
+  <script type="module" src="/ui/js/main.js"></script>
+</head>
+<body>
+  <div class="app" id="app">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button class="icon-btn" id="sidebarToggle" title="Toggle camera list ( [ )" aria-label="Toggle camera list"></button>
+        <a class="brand" href="/" aria-label="SightWatch home">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span class="brand-name">SightWatch</span>
+        </a>
+        <span class="conn-pill" id="connPill" data-state="connecting"><span class="conn-dot"></span><span class="conn-text">Connecting</span></span>
+        <span class="topbar-metric" id="camSummary"></span>
+      </div>
+
+      <div class="topbar-center">
+        <div class="segmented" id="layoutPicker" role="radiogroup" aria-label="Grid layout"></div>
+        <div class="pager" id="pager" hidden>
+          <button class="icon-btn sm" id="pagePrev" title="Previous page (←)" aria-label="Previous page"></button>
+          <span class="pager-label" id="pageLabel">1 / 1</span>
+          <button class="icon-btn sm" id="pageNext" title="Next page (→)" aria-label="Next page"></button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button class="conn-pill gpu-pill" id="gpuPill" type="button" hidden><span class="conn-dot"></span><span class="conn-text">GPU</span></button>
+        <span class="topbar-metric" id="cpuMetric" title="Server CPU (whole machine) / SightWatch process memory"></span>
+        <button class="icon-btn" id="alertsBtn" title="Alerts (A)" aria-label="Alerts">
+          <span class="badge" id="alertsBadge" hidden>0</span>
+        </button>
+        <button class="icon-btn" id="soundBtn" title="Alert sound (M)" aria-label="Toggle alert sound"></button>
+        <button class="icon-btn" id="settingsBtn" title="Settings" aria-label="Settings" aria-haspopup="true"></button>
+        <button class="icon-btn" id="fullscreenBtn" title="Fullscreen (F)" aria-label="Fullscreen"></button>
+        <button class="btn primary" id="addCameraBtn" title="Add camera (N)"></button>
+      </div>
+    </header>
+
+    <div class="conn-banner" id="connBanner" hidden role="status">
+      <span class="spinner sm"></span>
+      <span>Connection to the server was lost. Reconnecting…</span>
+    </div>
+
+    <div class="workspace">
+      <aside class="sidebar" id="sidebar" aria-label="Cameras"></aside>
+
+      <main class="stage" id="stage">
+        <div class="grid" id="grid" data-layout="4"></div>
+        <div class="empty-state" id="emptyState" hidden></div>
+      </main>
+
+      <aside class="drawer" id="alertsDrawer" aria-label="Alerts" aria-hidden="true"></aside>
+    </div>
+  </div>
+
+  <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
+  <div class="settings-panel" id="settingsPanel" hidden></div>
+
+  <dialog class="dialog" id="cameraDialog" aria-labelledby="cameraDialogTitle"></dialog>
+  <dialog class="dialog sm" id="confirmDialog"></dialog>
+  <dialog class="dialog" id="shortcutsDialog" aria-labelledby="shortcutsTitle"></dialog>
+
+  <noscript><div class="noscript">SightWatch needs JavaScript. The classic interface is at <a href="/classic">/classic</a>.</div></noscript>
+</body>
+</html>

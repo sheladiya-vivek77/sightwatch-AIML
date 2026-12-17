@@ -40,6 +40,25 @@ DEFAULT_MODEL_DIR = ROOT_DIR / "models" / "yolo11n-pose_openvino_model"
 FALLBACK_MODEL = ROOT_DIR / "models" / "yolo11n-pose.pt"
 
 
+def _hud_overlay(solved: SolvedCalibration) -> Optional[dict]:
+    """Calibrated cube wireframe + axes in normalised coordinates (for browser-side drawing)."""
+    c = solved.overlay_corners
+    if len(c) != 8:
+        return None
+    fx, fy = 1.0 / max(1, solved.width), 1.0 / max(1, solved.height)
+
+    def n(p):
+        return [round(p[0] * fx, 4), round(p[1] * fy, 4)]
+
+    ax = solved.overlay_axes or {}
+    return {
+        "floor": [n(p) for p in c[:4]],
+        "top": [n(p) for p in c[4:]],
+        "grid": [n(a) + n(b) for a, b in solved.overlay_grid],
+        "axes": {k: n(v) for k, v in ax.items() if k in ("origin", "x", "y", "z")},
+    }
+
+
 def get_best_model_path() -> str:
     """Selects OpenVINO FP16 model if available, else PyTorch weights."""
     if DEFAULT_MODEL_DIR.exists():
@@ -72,7 +91,11 @@ class CameraFallProcessor:
 
         self.enabled = False
         self.is_running = False
+        self.status = "off"            # off | loading | ready | error
         self.last_inference_time = 0.0
+        self.last_infer_ms = 0.0
+        self.version = 0               # bumped on every state change (drives overlay pushes)
+        self._frame_wh: Optional[Tuple[int, int]] = None
 
         # Configuration
         self.fall_cfg = FallCfg()
@@ -111,15 +134,23 @@ class CameraFallProcessor:
 
     def set_enabled(self, enabled: bool):
         self.enabled = enabled
+        self.version += 1
         if enabled:
             self.start()
 
     def set_calibration(self, cfg: Optional[CubeCalibration]):
         self.calibration_cache.set_config(cfg)
+        self.version += 1
 
     def get_calibration_dict(self) -> Optional[dict]:
         cfg = self.calibration_cache.get_config()
         return cfg.to_dict() if cfg is not None else None
+
+    def accepts(self, now: Optional[float] = None) -> bool:
+        """Cheap check for the camera thread: would submit_frame() take a frame right now?"""
+        if not self.enabled or not self.is_running:
+            return False
+        return (now or time.time()) - self.last_inference_time >= self.min_interval
 
     def submit_frame(self, frame: np.ndarray, ts: float):
         """Called by camera thread. Submits frame if enough time passed since last run."""
@@ -129,6 +160,7 @@ class CameraFallProcessor:
         now = time.time()
         if now - self.last_inference_time < self.min_interval:
             return
+        self._frame_wh = (frame.shape[1], frame.shape[0])
 
         # Try to place frame in queue, drop if queue full (never block camera thread)
         try:
@@ -203,13 +235,20 @@ class CameraFallProcessor:
         if solved is not None:
             cv2.putText(out, "3D REF", (12, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (34, 211, 238), 1, cv2.LINE_AA)
 
+        # Annotations are in the coordinates of the frame the model saw; scale to this frame.
+        aw, ah = annot.get("wh") or (w, h)
+        sx, sy = w / max(1, aw), h / max(1, ah)
+
+        def _pt(p):
+            return (int(p[0] * sx), int(p[1] * sy))
+
         for p in annot["people"]:
             state = p["state"]
             color = STATE_COLORS.get(state, GREY)
             box = p["box"]
             label = p["label"]
 
-            x1, y1, x2, y2 = (int(v) for v in box)
+            x1, y1, x2, y2 = int(box[0] * sx), int(box[1] * sy), int(box[2] * sx), int(box[3] * sy)
             # Clip bounds
             x1, y1 = max(0, x1), max(0, y1)
             x2, y2 = min(w - 1, x2), min(h - 1, y2)
@@ -221,7 +260,7 @@ class CameraFallProcessor:
             # Draw local 3D up-reference gauge alongside person if calibrated
             up_ref = p.get("up_ref")
             if up_ref is not None:
-                p_bot, p_top = up_ref
+                p_bot, p_top = _pt(up_ref[0]), _pt(up_ref[1])
                 cv2.line(out, p_bot, p_top, (255, 210, 60), 1, cv2.LINE_AA)
                 cv2.circle(out, p_bot, 3, (255, 210, 60), -1)
 
@@ -234,14 +273,12 @@ class CameraFallProcessor:
                         pt1, conf1 = kpts[idx1]
                         pt2, conf2 = kpts[idx2]
                         if conf1 >= 0.4 and conf2 >= 0.4 and pt1[0] > 0 and pt2[0] > 0:
-                            p1 = (int(pt1[0]), int(pt1[1]))
-                            p2 = (int(pt2[0]), int(pt2[1]))
-                            cv2.line(out, p1, p2, (255, 255, 0), 2, cv2.LINE_AA)
+                            cv2.line(out, _pt(pt1), _pt(pt2), (255, 255, 0), 2, cv2.LINE_AA)
 
                 # Draw joint points
                 for pt, conf in kpts:
                     if conf >= 0.4 and pt[0] > 0:
-                        cv2.circle(out, (int(pt[0]), int(pt[1])), 3, (0, 255, 255), -1)
+                        cv2.circle(out, _pt(pt), 3, (0, 255, 255), -1)
 
             # Draw label banner
             if label:
@@ -257,13 +294,73 @@ class CameraFallProcessor:
 
         return out
 
+    # ---------- browser overlay (normalised 0..1 coordinates, drawn client-side) ----------
+    def get_overlay(self) -> Optional[dict]:
+        """People, skeletons and the 3D calibration HUD for the web UI. None when nothing to draw."""
+        hud, calibrated = None, False
+        wh = self._frame_wh
+        if wh is None and self.calibration_cache.get_config() is not None:
+            wh = (1280, 720)
+        if wh is not None:
+            solved = self.calibration_cache.get_solved(*wh)
+            calibrated = solved is not None
+            if solved is not None and solved.cfg.show_overlay:
+                hud = _hud_overlay(solved)
+        if not self.enabled:
+            return {"on": False, "hud": hud} if hud else None
+
+        with self._annot_lock:
+            annot = self._latest_annotations
+        people = []
+        if annot and annot.get("people"):
+            W, H = annot.get("wh") or wh or (1, 1)
+            fx, fy = 1.0 / max(1, W), 1.0 / max(1, H)
+            for p in annot["people"]:
+                b = p["box"]
+                kp = p.get("keypoints")
+                up = p.get("up_ref")
+                state = p["state"]
+                people.append({
+                    "id": p["track_id"],
+                    "s": state.value if hasattr(state, "value") else str(state),
+                    "b": [round(float(b[0]) * fx, 4), round(float(b[1]) * fy, 4),
+                          round(float(b[2]) * fx, 4), round(float(b[3]) * fy, 4)],
+                    "l": p.get("label") or "",
+                    "k": [[round(float(pt[0]) * fx, 4), round(float(pt[1]) * fy, 4), round(float(c), 2)]
+                          for pt, c in kp] if kp else None,
+                    "u": [[round(float(up[0][0]) * fx, 4), round(float(up[0][1]) * fy, 4)],
+                          [round(float(up[1][0]) * fx, 4), round(float(up[1][1]) * fy, 4)]] if up else None,
+                })
+        return {
+            "on": True,
+            "st": self.status,
+            "alert": bool(annot and annot.get("has_alert")),
+            "ref": calibrated,
+            "people": people,
+            "hud": hud,
+        }
+
     def _worker_loop(self):
         log.info("[%s] Fall Guard AI worker started with model: %s", self.camera_id, self.model_path)
+        self.status = "loading"
+        self.version += 1
         try:
-            self._model = YOLO(self.model_path)
+            from runtime_tuning import MODEL_LOAD_LOCK  # one model load at a time, process-wide
+
+            with MODEL_LOAD_LOCK:
+                self._model = YOLO(self.model_path)
+                # The first call imports and compiles the OpenVINO backend: do it here, under the
+                # lock, so "ready" means ready (a blank frame has no detections for the tracker).
+                self._model.track(np.zeros((64, 64, 3), np.uint8), persist=True, tracker="bytetrack.yaml",
+                                  conf=0.4, imgsz=self.imgsz, device="cpu", classes=[0], verbose=False)
         except Exception as e:
-            log.error("[%s] Failed to load YOLO model: %e", self.camera_id, e)
+            log.error("[%s] Failed to load YOLO model: %s", self.camera_id, e)
+            self.status = "error"
+            self.version += 1
+            self.is_running = False
             return
+        self.status = "ready"
+        self.version += 1
 
         while not self._stop_event.is_set():
             try:
@@ -271,6 +368,7 @@ class CameraFallProcessor:
             except queue.Empty:
                 continue
 
+            t_start = time.time()
             try:
                 solved_cal = self.calibration_cache.get_solved(frame.shape[1], frame.shape[0])
                 infer_frame = frame
@@ -309,9 +407,16 @@ class CameraFallProcessor:
 
                 has_alert = False
                 for ev in events:
-                    self.sink.emit(ev, frame)
+                    record = self.sink.emit(ev, frame) or {}
                     has_alert = True
                     if self.on_fall_callback:
+                        details = dict(ev.details or {})
+                        snap = record.get("snapshot")
+                        if snap:
+                            try:
+                                details["snapshot"] = str(Path(snap).resolve().relative_to(ROOT_DIR))
+                            except ValueError:
+                                details["snapshot"] = snap
                         self.on_fall_callback({
                             "camera_id": self.camera_id,
                             "event_id": f"{int(ts)}_{ev.kind}_t{ev.track_id}",
@@ -320,7 +425,7 @@ class CameraFallProcessor:
                             "track_id": ev.track_id,
                             "ts": ts,
                             "time_str": time.strftime("%H:%M:%S"),
-                            "details": ev.details or {},
+                            "details": details,
                         })
 
                 # Prepare UI annotation metadata
@@ -364,9 +469,12 @@ class CameraFallProcessor:
                 with self._annot_lock:
                     self._latest_annotations = {
                         "ts": ts,
+                        "wh": (frame.shape[1], frame.shape[0]),
                         "people": people,
                         "has_alert": has_alert,
                     }
+                self.last_infer_ms = (time.time() - t_start) * 1000
+                self.version += 1
 
             except Exception as e:
                 log.exception("[%s] Fall Guard inference error: %s", self.camera_id, e)

@@ -54,7 +54,7 @@ class EventSink:
         self._pending = still
 
     # ---- called when the detector raises an event ----
-    def emit(self, ev: FallEvent, frame) -> None:
+    def emit(self, ev: FallEvent, frame) -> dict:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         eid = f"{stamp}_{ev.kind}_t{ev.track_id}"
         snap = self.dir / f"{eid}.jpg"
@@ -81,6 +81,7 @@ class EventSink:
 
         if self.cfg.webhook_url:
             self._pool.submit(self._post, record)
+        return record
 
     # ---- background work ----
     def _write_clip(self, p: dict) -> None:

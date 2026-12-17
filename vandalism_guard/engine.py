@@ -11,17 +11,22 @@ was measured offline:
 
 One model instance is shared by all cameras (it is ~345 MB). Each camera has its own
 worker thread and a 1-slot queue, so a slow CPU only drops windows, never blocks video.
+
+With a GPU worker connected (gpu_worker/, e.g. on Google Colab) the clips are classified there
+instead: each sampled frame is sent once as a JPEG and the worker keeps the camera's last 16.
+The CPU model is loaded only if the worker is unreachable (and the fallback is on).
 """
 from __future__ import annotations
 
 import os
 import time
+import uuid
 import queue
 import logging
 import threading
 from collections import deque
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional
 
 import cv2
 import numpy as np
@@ -39,6 +44,10 @@ PAD_SIZE = 360
 DEFAULT_THRESHOLD = float(os.getenv("VANDALISM_THRESHOLD", "0.8"))
 ALERT_COOLDOWN_S = float(os.getenv("VANDALISM_COOLDOWN_S", "30"))
 FLAG_HOLD_S = 4.0        # keep the on-screen red banner this long after the last hit
+REMOTE_JPEG_QUALITY = 90  # frames sent to the GPU worker (360x360, ~20 KB each)
+# A dropped link is noticed sooner, by the connection's ping (~20 s). This is for a worker that is
+# connected but slow: waiting beats resending, which would only pile more work onto it.
+REMOTE_TIMEOUT_S = 60.0
 
 
 def find_model_dir() -> Optional[Path]:
@@ -75,7 +84,9 @@ class VandalismModel:
 
     @classmethod
     def get(cls) -> "VandalismModel":
-        with cls._instance_lock:
+        from runtime_tuning import MODEL_LOAD_LOCK  # one model load at a time, process-wide
+
+        with MODEL_LOAD_LOCK, cls._instance_lock:
             if cls._instance is None:
                 cls._instance = cls()
             return cls._instance
@@ -89,6 +100,9 @@ class VandalismModel:
             raise FileNotFoundError(
                 "Vandalism model not found. Put config.json, model.safetensors and "
                 "preprocessor_config.json in models/vandalism_model/ or set VANDALISM_MODEL_DIR.")
+        from runtime_tuning import configure_torch
+
+        configure_torch(torch)
         self.torch = torch
         self.model_dir = model_dir
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -128,10 +142,18 @@ class CameraVandalismProcessor:
 
         self.enabled = False
         self.is_running = False
-        self.status = "off"            # off | loading | ready | error
+        self.status = "off"            # off | loading | ready | waiting (for the GPU worker) | error
         self.error: Optional[str] = None
+        self.backend: Optional[str] = None   # where scores are computed: "gpu" (worker) | "cpu"
+        self.gpu_ms = 0.0                    # model time on the worker (last_infer_ms adds the network)
 
-        self._frames: deque = deque(maxlen=NUM_FRAMES)
+        self._frames: deque = deque(maxlen=NUM_FRAMES)   # (seq, prepared RGB frame)
+        self._seq = 0
+        self._stream_key = f"{camera_id}-{uuid.uuid4().hex[:8]}"  # this camera's frame cache on the worker
+        self._sent_seqs: set = set()         # frames the worker holds for this camera
+        self._sent_conn = -1                 # ... on this worker connection
+        self._jpegs: Dict[int, bytes] = {}
+        self._warned_ts = 0.0
         self._new_since_infer = 0
         self._last_sample_ts = 0.0
         self._last_frame_bgr: Optional[np.ndarray] = None
@@ -141,6 +163,7 @@ class CameraVandalismProcessor:
         self.last_p = 0.0
         self.smoothed = 0.0
         self.last_infer_ms = 0.0
+        self.version = 0               # bumped on every state change (drives overlay pushes)
         self._last_hit_ts = 0.0
         self._last_alert_ts = 0.0
         self._state_lock = threading.Lock()
@@ -163,6 +186,7 @@ class CameraVandalismProcessor:
 
     def set_enabled(self, enabled: bool):
         self.enabled = enabled
+        self.version += 1
         if enabled:
             self.start()
         else:
@@ -176,6 +200,7 @@ class CameraVandalismProcessor:
             self._new_since_infer = 0
             self.last_p = self.smoothed = 0.0
             self._last_hit_ts = 0.0
+        self.version += 1
 
     def get_info(self) -> dict:
         return {
@@ -185,9 +210,28 @@ class CameraVandalismProcessor:
             "vandalism_p": round(self.smoothed, 3),
             "vandalism_threshold": self.threshold,
             "vandalism_infer_ms": round(self.last_infer_ms),
+            "vandalism_backend": self.backend if self.enabled else None,
+        }
+
+    def get_overlay(self) -> Optional[dict]:
+        """Compact state for the web UI (drawn client-side)."""
+        if not self.enabled:
+            return None
+        return {
+            "st": self.status,
+            "p": round(self.smoothed, 3),
+            "thr": self.threshold,
+            "flag": self.is_flagged(),
+            "ms": round(self.last_infer_ms),
+            "err": self.error,
+            "be": self.backend,
         }
 
     # ---------- camera thread side (must stay cheap) ----------
+    def accepts(self, ts: float) -> bool:
+        """Would submit_frame() sample this frame? (lets the camera skip resizing otherwise)"""
+        return self.enabled and self.is_running and ts - self._last_sample_ts >= 1.0 / SAMPLE_FPS
+
     def submit_frame(self, frame_bgr: np.ndarray, ts: float):
         if not self.enabled or not self.is_running:
             return
@@ -195,7 +239,8 @@ class CameraVandalismProcessor:
             return
         self._last_sample_ts = ts
         with self._state_lock:
-            self._frames.append(prepare_frame(frame_bgr))
+            self._frames.append((self._seq, prepare_frame(frame_bgr)))
+            self._seq += 1
             self._last_frame_bgr = frame_bgr
             self._new_since_infer += 1
             ready = len(self._frames) == NUM_FRAMES and self._new_since_infer >= STEP
@@ -212,9 +257,19 @@ class CameraVandalismProcessor:
             except queue.Full:
                 pass
 
+    def _flag_hold_s(self) -> float:
+        # A new score arrives every max(STEP / SAMPLE_FPS, inference time) seconds, and CPU
+        # inference can take several seconds: hold the flag past that gap or the banner blinks.
+        return max(FLAG_HOLD_S, 1.5 * max(STEP / SAMPLE_FPS, self.last_infer_ms / 1000) + 1.0)
+
     def is_flagged(self, now: Optional[float] = None) -> bool:
+        """Up while the latest score is over the threshold (until the next score is due), and
+        for at least FLAG_HOLD_S after the last hit so a short hit is still seen."""
+        if not self.enabled:
+            return False
         now = now or time.time()
-        return self.enabled and (now - self._last_hit_ts) < FLAG_HOLD_S
+        hold = self._flag_hold_s() if self.smoothed >= self.threshold else FLAG_HOLD_S
+        return now - self._last_hit_ts < hold
 
     def annotate_frame(self, frame: np.ndarray) -> np.ndarray:
         if not self.enabled:
@@ -236,6 +291,8 @@ class CameraVandalismProcessor:
                 text, color = f"Vandalism AI  p={self.smoothed:.2f}", (200, 200, 200)
             elif self.status == "loading":
                 text, color = "Vandalism AI  loading model...", (11, 158, 245)
+            elif self.status == "waiting":
+                text, color = "Vandalism AI  waiting for GPU server...", (11, 158, 245)
             elif self.status == "error":
                 text, color = "Vandalism AI  ERROR (see logs)", (60, 60, 255)
             else:
@@ -250,33 +307,105 @@ class CameraVandalismProcessor:
         return out
 
     # ---------- inference thread ----------
-    def _worker_loop(self):
-        self.status = "loading"
-        try:
-            model = VandalismModel.get()
-        except Exception as e:  # missing torch/transformers/model files
-            self.status, self.error = "error", str(e)
-            log.exception("[%s] vandalism model failed to load", self.camera_id)
-            self.is_running = False
-            return
-        self.status, self.error = "ready", None
+    def _set_status(self, status: str, error: Optional[str] = None):
+        if status != self.status or error != self.error:
+            self.status, self.error = status, error
+            self.version += 1
 
+    def _worker_loop(self):
+        from gpu_worker.client import WorkerError, WorkerUnavailable, gpu
+
+        local: Optional[VandalismModel] = None     # this PC's model: loaded only when it is needed
+        local_error: Optional[str] = None
+        self._set_status("loading")
         while not self._stop_event.is_set():
+            if not self.enabled:
+                self._stop_event.wait(0.5)
+                continue
+            be = gpu.choose("vandal", local_ready=local is not None)
+            if be == "cpu" and local is None:
+                if local_error is None:
+                    self._set_status("loading")
+                    try:
+                        local = VandalismModel.get()
+                    except Exception as e:  # missing torch/transformers/model files
+                        log.exception("[%s] vandalism model failed to load", self.camera_id)
+                        local_error = str(e)
+                        if not gpu.configured:      # nothing else to run on
+                            self._set_status("error", local_error)
+                            self.is_running = False
+                            return
+                    continue                        # decide again: the worker may be back by now
+                be = None
+            if be is None:
+                self._set_status("waiting", local_error)
+            else:
+                self.backend = be
+                self._set_status("ready")
+
             try:
                 clip, ts = self._in_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
-            if not self.enabled:
+            if not self.enabled or be is None:
                 continue
             t0 = time.time()
             try:
-                p = model.predict(clip)
+                if be == "gpu":
+                    p = self._predict_remote(gpu, clip)
+                else:
+                    p = local.predict([f for _, f in clip])
+                    self.gpu_ms = 0.0
+            except (WorkerUnavailable, WorkerError) as e:
+                self._warn_remote(e)
+                continue
             except Exception:
                 log.exception("[%s] vandalism inference failed", self.camera_id)
                 self._stop_event.wait(1.0)
                 continue
             self.last_infer_ms = (time.time() - t0) * 1000
             self._on_score(p)
+
+    def _predict_remote(self, gpu, clip) -> float:
+        """Classify the clip on the GPU worker, sending only the frames it does not hold yet."""
+        from gpu_worker.client import WorkerError
+        from gpu_worker.protocol import encode_jpeg
+
+        frames = dict(clip)
+        seqs = [s for s, _ in clip]
+        self._jpegs = {s: b for s, b in self._jpegs.items() if s in frames}
+        for attempt in range(2):
+            if gpu.conn_id != self._sent_conn:      # new connection: the worker has none of our frames
+                self._sent_conn, self._sent_seqs = gpu.conn_id, set()
+            new = [s for s in seqs if s not in self._sent_seqs]
+            blobs = []
+            for s in new:
+                jpg = self._jpegs.get(s)
+                if jpg is None:
+                    jpg = self._jpegs[s] = encode_jpeg(cv2.cvtColor(frames[s], cv2.COLOR_RGB2BGR),
+                                                       REMOTE_JPEG_QUALITY)
+                blobs.append(jpg)
+            try:
+                res = gpu.call("vandal", blobs, timeout=REMOTE_TIMEOUT_S,
+                               key=self._stream_key, seqs=seqs, new=new)
+            except WorkerError as e:
+                self._sent_seqs = set()
+                if e.code == "missing" and attempt == 0:
+                    continue                        # the worker lost our frames: send the whole clip
+                raise
+            except Exception:
+                self._sent_seqs = set()
+                raise
+            self._sent_seqs = set(seqs)
+            self.gpu_ms = float(res.get("ms") or 0.0)
+            return float(res["p"])
+        raise WorkerError("the worker did not keep the clip's frames", "missing")
+
+    def _warn_remote(self, e: Exception):
+        now = time.time()
+        if now - self._warned_ts >= 30:
+            self._warned_ts = now
+            log.warning("[%s] vandalism check on the GPU server failed: %s", self.camera_id, e)
 
     def _on_score(self, p: float):
         now = time.time()
@@ -285,6 +414,7 @@ class CameraVandalismProcessor:
             self.last_p = p
             self.smoothed = float(np.mean(self._scores))
             snapshot = self._last_frame_bgr
+        self.version += 1
         if self.smoothed < self.threshold:
             return
         self._last_hit_ts = now
