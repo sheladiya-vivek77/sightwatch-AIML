@@ -60,7 +60,12 @@ export function gpuStatus(g) {
       .filter(([, s]) => s !== 'off')
       .map(([k, s]) => `${MODEL_NAMES[k] || k} ${s}`)
       .join(' · ');
-    const rate = g.up_kbps ? ` · sending ${fmtBitrate(g.up_kbps)}` : '';
+    const chk = g.checks || {};
+    const per = (v) => (v >= 10 ? Math.round(v) : v.toFixed(1));
+    const checks = [chk.vandal ? `vandalism ${per(chk.vandal)}` : '', chk.smoke ? `smoking ${per(chk.smoke)}` : '']
+      .filter(Boolean).join(', ');
+    const rate = (checks ? ` · checks a second: ${checks}` : '') + (g.up_kbps ? ` · sending ${fmtBitrate(g.up_kbps)}` : '')
+      + (g.util != null ? ` · GPU busy ${g.util}%` : g.busy != null ? ` · models busy ${g.busy}% of the time` : '');
     if (g.gpu === 'CPU') {   // e.g. a Colab notebook started without a GPU runtime: slower than this PC
       return { tone: 'warn', text: 'Connected, but the server has no GPU',
         detail: `${models} · In Colab: Runtime › Change runtime type › T4 GPU, then run the notebook again` };
@@ -174,6 +179,7 @@ export class SettingsPanel {
             <input class="input input-sm" data-gpu="key" type="password" spellcheck="false" autocomplete="new-password"
               placeholder="Token, or the part after #key="></label>
           ${sw('gpuFallback', g.fallback !== false, 'Use this PC while the server is offline', 'Otherwise vandalism and smoking pause until it is back')}
+          ${sw('gpuFilesWait', g.files_wait === true, 'Videos wait for every check', 'On: a video file pauses while the GPU server catches up, so every frame is checked and each play gives the same result. Off: videos play smoothly and get as many checks as the server can take, like live cameras.')}
         </div>
         <div class="gpu-status" data-gpu-status data-tone="idle">
           <span class="conn-dot"></span><span><span class="gs-text"></span><span class="gs-detail"></span></span>
@@ -208,6 +214,10 @@ export class SettingsPanel {
       } else if (name === 'gpuFallback') {
         el.disabled = true;
         if (!(await this._gpuSave({ fallback: el.checked }))) el.checked = !el.checked;
+        el.disabled = false;
+      } else if (name === 'gpuFilesWait') {
+        el.disabled = true;
+        if (!(await this._gpuSave({ files_wait: el.checked }))) el.checked = !el.checked;
         el.disabled = false;
       } else {
         this.deps.setPrefs({ [name]: el.checked });
@@ -296,6 +306,8 @@ export class SettingsPanel {
       !(needKey || keyEl.value || document.activeElement === keyEl));
     const fallback = this.panel.querySelector('[data-sw="gpuFallback"]');
     if (!fallback.disabled) fallback.checked = g.fallback !== false;
+    const wait = this.panel.querySelector('[data-sw="gpuFilesWait"]');
+    if (!wait.disabled) wait.checked = g.files_wait === true;
   }
 
   /** "Use a GPU server" switch. On without a URL is allowed: this PC runs the models until one is pasted. */

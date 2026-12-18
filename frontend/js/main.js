@@ -161,7 +161,10 @@ function renderGpu() {
   setHidden(pill, !(g && g.enabled));
   if (!g || !g.enabled) return;
   let state = GPU_PILL_STATE[g.state] || 'partial';
-  let text = g.state === 'online' ? `GPU ${shortGpuName(g.gpu)}${g.rtt ? ` · ${g.rtt} ms` : ''}`
+  // how busy the GPU is: NVIDIA's utilisation, else the share of time the models ran
+  const busy = g.util != null ? g.util : g.busy;
+  let text = g.state === 'online'
+    ? `GPU ${shortGpuName(g.gpu)}${busy != null ? ` · ${busy}%` : ''}${g.rtt ? ` · ${g.rtt} ms` : ''}`
     : g.state === 'connecting' ? 'GPU connecting' : 'GPU offline';
   if (!g.configured) {                       // this PC runs the AI meanwhile
     [state, text] = ['partial', g.url ? 'GPU server: needs key' : 'GPU server: set URL'];

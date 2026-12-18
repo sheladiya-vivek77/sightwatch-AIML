@@ -423,7 +423,9 @@ class CameraFallProcessor:
                             "kind": ev.kind,
                             "severity": ev.severity.value,
                             "track_id": ev.track_id,
-                            "ts": ts,
+                            # ts above is stream time (a video file's own clock); the alert list
+                            # shows when the alert was raised
+                            "ts": time.time(),
                             "time_str": time.strftime("%H:%M:%S"),
                             "details": details,
                         })

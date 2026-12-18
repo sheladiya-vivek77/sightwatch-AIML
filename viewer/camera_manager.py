@@ -6,6 +6,11 @@ slow stage drops frames instead of adding delay:
 
   capture thread   RTSP / video file / test pattern -> decoded frame at native size
                    -> AI processors (cheap submit; each samples at its own rate)
+                   AI time is the stream's clock: a video file's own (frame number / fps), so it
+                   is checked on the same frames every time it plays. With a GPU server, a video
+                   file plays at its own pace and gets as many checks as the server can take, unless
+                   Settings › "Videos wait for every check" is on: then it waits for the server when
+                   it falls behind, so every frame is checked (live cameras can't wait).
   encoder thread   latest frame -> one JPEG per output width that a browser asked for
                    (never upscaled; nothing is encoded while nobody is watching)
   viewer/live.py   asyncio fan-out of frames + AI overlay data to the browsers
@@ -38,7 +43,7 @@ from gpu_worker.client import gpu
 from gpu_worker.protocol import split_key
 from runtime_tuning import boost_current_thread
 from smoking_guard.engine import CameraSmokingProcessor
-from vandalism_guard.engine import CameraVandalismProcessor
+from vandalism_guard.engine import AI_FRAME_WIDTH, CameraVandalismProcessor, ai_resize
 
 from .live import hub, json_default
 
@@ -56,7 +61,7 @@ CONFIG_FILE = Path(os.getenv("SIGHTWATCH_CONFIG") or (ROOT_DIR / "config" / "cam
 CONFIG_DIR = CONFIG_FILE.parent
 
 JPEG_QUALITY = int(os.getenv("SW_JPEG_QUALITY", "80"))
-AI_FRAME_WIDTH = int(os.getenv("SW_AI_WIDTH", "960"))  # frame size for pose / vandalism models
+AI_HOLD_STALL_S = 20.0       # a video file waiting for the GPU server gives up after this long without progress
 NATIVE_SNAP = 0.8            # a requested width >= 80% of the source is served at native size
 SUBSTREAM_MAX_WIDTH = 640    # tiles up to this width are served well by a camera's sub stream
 VARIANT_UP_DELAY_S = 0.5     # switch to the main stream quickly when a large tile needs it ...
@@ -102,6 +107,13 @@ def build_packet(cam_id: bytes, seq: int, w: int, h: int, src_w: int, src_h: int
     return b"".join((bytes((1, len(cam_id))), cam_id,
                      _PKT.pack(seq & 0xFFFFFFFF, w, h, min(src_w, 65535), min(src_h, 65535), ts),
                      jpeg))
+
+
+def _play_anchor() -> float:
+    """The wall clock now, on a 1/1024 s grid: the AI time of a video file's first frame. A frame's
+    AI time (anchor + offset) then rounds the same way on every play, so ties between two frames
+    (e.g. the nearest one to "5 s before" at 12.5 fps) break the same way each time."""
+    return float(int(time.time() * 1024)) / 1024
 
 
 class CameraState(str, Enum):
@@ -160,12 +172,15 @@ class CameraStream:
             self.fall_guard.set_enabled(True)
         self.vandalism = CameraVandalismProcessor(
             camera_id=self.camera_id, on_alert_callback=self._handle_alert)
-        if vandalism_enabled:
-            self.vandalism.set_enabled(True)
         self.smoking = CameraSmokingProcessor(
             camera_id=self.camera_id, on_alert_callback=self._handle_alert)
+        # a video file can wait for the GPU server, so that every frame is checked (if switched on)
+        self.vandalism.source_is_file = self.smoking.source_is_file = self.is_video_file()
+        if vandalism_enabled:
+            self.vandalism.set_enabled(True)
         if smoking_enabled:
             self.smoking.set_enabled(True)
+        self._ai_wait_ts = 0.0                    # last time the video waited for the GPU server
 
         # Threads and hand-off state
         self._stop_event = threading.Event()
@@ -225,21 +240,59 @@ class CameraStream:
         self.smoking.reset()
 
     def _submit_ai(self, frame: np.ndarray, ts: float):
+        """ts: the frame's stream time (a video file's own clock, a live camera's arrival time)."""
         fg, vd, sm = self.fall_guard, self.vandalism, self.smoking
-        if fg.accepts() or vd.accepts(ts):
+        small = None
+        if fg.accepts():
             small = self._ai_frame(frame)
             fg.submit_frame(small, ts)     # each processor re-checks its own sampling rate
-            vd.submit_frame(small, ts)
+        if vd.accepts(ts):
+            # every frame with a GPU server: the vandalism engine shrinks those on its own thread
+            vd.submit_frame(frame, ts, small)
         if sm.accepts(ts):
             sm.submit_frame(frame, ts)     # full resolution: cigarettes are a few pixels wide
 
     @staticmethod
     def _ai_frame(frame: np.ndarray) -> np.ndarray:
-        h, w = frame.shape[:2]
-        if w <= AI_FRAME_WIDTH:
-            return frame
-        return cv2.resize(frame, (AI_FRAME_WIDTH, max(2, round(h * AI_FRAME_WIDTH / w))),
-                          interpolation=cv2.INTER_AREA)
+        return ai_resize(frame)
+
+    def _hold_for_ai(self):
+        """A video file whose frames are all checked on the GPU server waits here while frames are
+        queued for it, so none is skipped. Gives up after AI_HOLD_STALL_S without progress."""
+        vd, sm = self.vandalism, self.smoking
+        if not (vd.holding() or sm.holding()):
+            return
+        self._ai_wait_ts = time.time()
+        progress, last = vd.progress + sm.progress, time.monotonic()
+        while not self._stop_event.is_set() and not self._restart_requested and not self.paused:
+            self._stop_event.wait(0.005)
+            if not (vd.holding() or sm.holding()):
+                return
+            self._ai_wait_ts = time.time()
+            now_progress = vd.progress + sm.progress
+            if now_progress != progress:
+                progress, last = now_progress, time.monotonic()
+            elif time.monotonic() - last > AI_HOLD_STALL_S:
+                log.warning("[%s] the GPU server checked nothing for %.0f s: playing on without "
+                            "the waiting frames", self.camera_id, AI_HOLD_STALL_S)
+                vd.skip_backlog()
+                sm.skip_backlog()
+                return
+
+    def _drain_ai(self):
+        """Before a video file loops: let the GPU server finish this play's frames, so every play
+        is checked on the same frames."""
+        vd, sm = self.vandalism, self.smoking
+        progress, last = vd.progress + sm.progress, time.monotonic()
+        while not (vd.drained() and sm.drained()):
+            if self._stop_event.is_set() or self._restart_requested or self.paused:
+                return
+            self._stop_event.wait(0.01)
+            now_progress = vd.progress + sm.progress
+            if now_progress != progress:
+                progress, last = now_progress, time.monotonic()
+            elif time.monotonic() - last > AI_HOLD_STALL_S:
+                return
 
     # ------------------------------------------------------------------ source helpers
     def is_video_file(self) -> bool:
@@ -464,15 +517,20 @@ class CameraStream:
             "ai": {
                 "fall": {"on": fg.enabled, "st": fg.status if fg.enabled else "off",
                          "ms": round(fg.last_infer_ms)},
+                # chk: checks per second (vandalism: clips, one ending at each checked frame)
                 "vandal": {"on": vd.enabled, "st": vd.status if vd.enabled else "off",
                            "p": round(vd.smoothed, 3), "thr": vd.threshold, "flag": vd.is_flagged(),
                            "ms": round(vd.last_infer_ms), "err": vd.error,
-                           "be": vd.backend, "gms": round(vd.gpu_ms)},
+                           "be": vd.backend, "gms": round(vd.gpu_ms),
+                           "chk": round(vd.checks.rate(), 1) if vd.enabled else 0},
                 "smoke": {"on": sm.enabled, "st": sm.status if sm.enabled else "off",
                           "c": round(sm.combo, 3), "z": round(sm.zs, 3), "thr": sm.threshold,
                           "flag": sm.is_flagged(), "ms": round(sm.last_infer_ms), "err": sm.error,
-                          "be": sm.backend, "gms": round(sm.gpu_ms)},
+                          "be": sm.backend, "gms": round(sm.gpu_ms),
+                          "chk": round(sm.checks.rate(), 1) if sm.enabled else 0},
             },
+            # the video is waiting for the GPU server to check every frame (it plays slower)
+            "ai_wait": time.time() - self._ai_wait_ts < 2.0,
         }
 
     # ------------------------------------------------------------------ classic UI frames
@@ -618,7 +676,9 @@ class CameraStream:
         hub.notify(self.camera_id, "overlay")
 
     # ------------------------------------------------------------------ capture thread
-    def _handle_frame(self, frame: np.ndarray, ts: float):
+    def _handle_frame(self, frame: np.ndarray, ts: float, t_ai: Optional[float] = None):
+        """ts: when the frame was captured (wall clock, for the viewers). t_ai: its stream time for
+        the AI, when that is not ts (a video file's own clock)."""
         h, w = frame.shape[:2]
         if self.original_resolution != (w, h):
             self.original_resolution = (w, h)
@@ -630,7 +690,7 @@ class CameraStream:
             self._raw, self._raw_ts = frame, ts
             self._raw_seq += 1
             self._cond.notify_all()
-        self._submit_ai(frame, ts)
+        self._submit_ai(frame, ts if t_ai is None else t_ai)
 
     def _reset_fps(self):
         self._fps_count, self._fps_t0 = 0, time.time()
@@ -744,6 +804,7 @@ class CameraStream:
         readable: Dict[str, int] = {}   # path -> frames that could actually be read
         looping = False                 # reopening only to loop back: keep the tile LIVE
         next_t = time.perf_counter()
+        anchor = _play_anchor()         # AI time of frame 0 in this play: wall clock when it starts
         while not self._stop_event.is_set():
             if not looping and self.state != CameraState.RECONNECTING:
                 self.state = CameraState.CONNECTING
@@ -784,6 +845,8 @@ class CameraStream:
                         continue
                     restart = self._restart_requested
                     if restart or (n_frames > 2 and pos >= n_frames - 2):
+                        if not restart:
+                            self._drain_ai()           # finish checking this play first
                         self._restart_requested = False
                         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                         pos = 0
@@ -801,14 +864,20 @@ class CameraStream:
                             readable[path] = pos       # true length: rewind before it next time
                         looping = pos > 0              # played some frames: loop by reopening
                         break
+                    if pos == 0:
+                        anchor = _play_anchor()
                     pos += 1
-                    self._handle_frame(frame, time.time())
+                    # AI time runs on the file's clock: the same frames are sampled on every play,
+                    # and the models see the true pace even when the video waits for the GPU
+                    self._handle_frame(frame, time.time(), anchor + (pos - 1) * interval)
+                    self._hold_for_ai()
                     next_t = self._pace(next_t + interval)
             finally:
                 self._release(cap)
                 if self._cap is cap:
                     self._cap = None
             if looping:
+                self._drain_ai()
                 self._reset_ai_state()
                 continue
             self.fps = 0.0
@@ -940,13 +1009,18 @@ class CameraFleetManager:
         url, key = split_key(saved.get("url") or os.getenv("SW_GPU_WORKER_URL", ""))
         token = key or saved.get("token") or os.getenv("SW_GPU_WORKER_TOKEN", "")
         gpu.configure(url=url, token=token, enabled=bool(saved.get("enabled", url and token)),
-                      fallback=bool(saved.get("fallback", True)))
+                      fallback=bool(saved.get("fallback", True)),
+                      # (configs from before 18 Dec 2026 have "files_every_frame", on by default:
+                      # ignored, so that videos play smoothly unless switched on again)
+                      files_wait=bool(saved.get("files_wait", False)))
 
     def set_gpu_worker(self, url: Optional[str] = None, token: Optional[str] = None,
-                       enabled: Optional[bool] = None, fallback: Optional[bool] = None):
+                       enabled: Optional[bool] = None, fallback: Optional[bool] = None,
+                       files_wait: Optional[bool] = None):
         """Settings panel. A cleared URL keeps the switch and the saved key: vandalism and smoking
         run on this PC until a URL is pasted again."""
-        gpu.configure(url=url, token=token, enabled=enabled, fallback=fallback)
+        gpu.configure(url=url, token=token, enabled=enabled, fallback=fallback,
+                      files_wait=files_wait)
         self._gpu_saved = True
         self.save_config()
 

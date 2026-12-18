@@ -4,8 +4,14 @@ use from their own threads. SightWatch always connects out, so nothing on its ne
 
   gpu.configure(url, token, enabled, fallback)   from the config file / Settings panel
   gpu.choose("vandal", local_ready)              -> "gpu" | "cpu" | None (wait for the worker)
-  gpu.call("vandal", blobs, timeout, **fields)   blocking request -> response dict
+  gpu.submit("vandal", blobs, ttl, **fields)     send a request, don't wait -> Request
+  gpu.result(request)                            its answer (once request.future is done)
+  gpu.call("vandal", blobs, timeout, **fields)   both in one: blocking request -> response dict
   gpu.status()                                   for the UI (sent with the 1 Hz stats)
+
+With the worker online the engines check every frame they can (gpu_worker/dense.py): each camera
+keeps several requests in flight (its even share of what the worker can take), so the network's
+round trip does not limit how many frames are checked. The worker reports how busy its GPU is.
 
 The connection thread reconnects with backoff. While the worker is unreachable the engines use this
 PC's CPU, after OFFLINE_GRACE_S so that a short reconnect does not load the CPU models, unless the
@@ -26,11 +32,13 @@ from concurrent.futures import TimeoutError as FutureTimeout
 from typing import Dict, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
+from .dense import Meter
 from .protocol import PROTOCOL_VERSION, pack_request, split_key, worker_ws_url
 
 log = logging.getLogger(__name__)
 
 OFFLINE_GRACE_S = 15.0       # worker unreachable this long -> fall back to this PC's CPU
+_CHECK_OF = {"smoke_det": "smoke", "smoke_crops": None}   # request op -> model whose checks it counts
 
 
 class WorkerUnavailable(RuntimeError):
@@ -44,6 +52,16 @@ class WorkerError(RuntimeError):
     def __init__(self, message: str, code: Optional[str] = None):
         super().__init__(message)
         self.code = code
+
+
+class Request:
+    """One request in flight. future resolves to the worker's answer (a dict) or fails with
+    WorkerUnavailable when the connection drops."""
+
+    __slots__ = ("rid", "op", "future", "sent", "nbytes")
+
+    def __init__(self, rid: int, op: str, future: Future, sent: float, nbytes: int) -> None:
+        self.rid, self.op, self.future, self.sent, self.nbytes = rid, op, future, sent, nbytes
 
 
 def _host(url: str) -> str:
@@ -99,6 +117,10 @@ class GpuWorkerClient:
         self.token = ""
         self.enabled = False
         self.fallback = True
+        # Video files wait for the GPU server when it falls behind, so every frame is checked and a
+        # file gives the same results every time it plays. Off (default): videos play smoothly and
+        # get as many checks as the server can take, like live cameras.
+        self.files_wait = False
         self.state = "off"                    # off | connecting | online | offline
         self.error: Optional[str] = None
         self.key_rejected = False             # the worker refused the access key (HTTP 401/403)
@@ -111,12 +133,15 @@ class GpuWorkerClient:
         self._offline_since = time.time()
         self._ws = None
         self._pending: Dict[int, Future] = {}
+        self._ops: Dict[int, str] = {}        # request id -> op, for the per-model check rates
+        self._done = {"vandal": Meter(), "smoke": Meter()}    # answers per second, by model
         self._ids = itertools.count(1)
         self._lock = threading.Lock()
         self._send_lock = threading.Lock()
         self._wake = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._sent: deque = deque()           # (monotonic time, bytes) over the last 5 s
+        self._load: Tuple[float, dict] = (0.0, {})   # the worker's last load report (monotonic time, msg)
         self._logged_err: Optional[str] = None
 
     # ------------------------------------------------------------------ settings
@@ -125,8 +150,11 @@ class GpuWorkerClient:
         return self.enabled and bool(self.url) and bool(self.token)
 
     def configure(self, url: Optional[str] = None, token: Optional[str] = None,
-                  enabled: Optional[bool] = None, fallback: Optional[bool] = None) -> None:
+                  enabled: Optional[bool] = None, fallback: Optional[bool] = None,
+                  files_wait: Optional[bool] = None) -> None:
         with self._lock:
+            if files_wait is not None:
+                self.files_wait = bool(files_wait)
             before = (self.url, self.token, self.enabled)
             if url is not None:               # the Server URL may carry the access key (#key=...)
                 self.url, key = split_key(url)
@@ -155,7 +183,8 @@ class GpuWorkerClient:
 
     def settings(self) -> dict:
         """What the config file stores (includes the token: never send this to a browser)."""
-        return {"url": self.url, "token": self.token, "enabled": self.enabled, "fallback": self.fallback}
+        return {"url": self.url, "token": self.token, "enabled": self.enabled, "fallback": self.fallback,
+                "files_wait": self.files_wait}
 
     # ------------------------------------------------------------------ engines
     def choose(self, model: str, local_ready: bool) -> Optional[str]:
@@ -184,8 +213,11 @@ class GpuWorkerClient:
             info = self.hello.get(model)
             return dict(info) if isinstance(info, dict) else {}
 
-    def call(self, op: str, blobs: Sequence[bytes] = (), timeout: float = 20.0, **fields) -> dict:
-        """Send one request and wait for its answer. Raises WorkerUnavailable / WorkerError."""
+    def submit(self, op: str, blobs: Sequence[bytes] = (), ttl: float = 20.0, **fields) -> Request:
+        """Send one request without waiting for its answer. Raises WorkerUnavailable.
+
+        ttl: how long the caller will wait. The worker drops the request if it is still queued
+        after that, instead of spending GPU time on an answer nobody waits for."""
         with self._lock:
             ws = self._ws
             if ws is None:
@@ -193,27 +225,44 @@ class GpuWorkerClient:
             rid = next(self._ids)
             fut: Future = Future()
             self._pending[rid] = fut
-        # ttl: the worker drops this request if it is still queued when we stop waiting for it
-        data = pack_request({"id": rid, "op": op, "ttl": round(timeout, 1), **fields}, blobs)
+            self._ops[rid] = op
+        data = pack_request({"id": rid, "op": op, "ttl": round(ttl, 1), **fields}, blobs)
+        # timed from before the upload: a slow upload link shows up in the answer time, so the
+        # engines send less instead of queueing frames behind it
+        sent = time.monotonic()
         try:
             with self._send_lock:
                 ws.send(data)
         except Exception as e:
             with self._lock:
                 self._pending.pop(rid, None)
+                self._ops.pop(rid, None)
             raise WorkerUnavailable(_describe(e)) from None
         self._count(len(data))
+        return Request(rid, op, fut, sent, len(data))
+
+    def result(self, req: Request, timeout: Optional[float] = None) -> dict:
+        """The answer to a submitted request. Raises WorkerUnavailable / WorkerError."""
         try:
-            res = fut.result(timeout)
+            res = req.future.result(timeout)
         except FutureTimeout:
-            with self._lock:
-                self._pending.pop(rid, None)
+            self.abandon(req)
             self.failures += 1
-            raise WorkerError(f"no answer within {timeout:.0f} s", "timeout") from None
+            raise WorkerError(f"no answer within {timeout or 0:.0f} s", "timeout") from None
         if not res.get("ok"):
             self.failures += 1
             raise WorkerError(res.get("err") or "the worker reported an error", res.get("code"))
         return res
+
+    def abandon(self, req: Request) -> None:
+        """Stop waiting for a request (it timed out): a late answer is ignored."""
+        with self._lock:
+            self._pending.pop(req.rid, None)
+            self._ops.pop(req.rid, None)
+
+    def call(self, op: str, blobs: Sequence[bytes] = (), timeout: float = 20.0, **fields) -> dict:
+        """Send one request and wait for its answer. Raises WorkerUnavailable / WorkerError."""
+        return self.result(self.submit(op, blobs, ttl=timeout, **fields), timeout)
 
     # ------------------------------------------------------------------ UI
     def status(self) -> dict:
@@ -224,6 +273,8 @@ class GpuWorkerClient:
             ws = self._ws
             online = self.state == "online" and ws is not None
             rtt = getattr(ws, "latency", 0.0) if online else 0.0
+            at, load = self._load
+            load = load if online and now - at < 3 * 2.0 else {}   # the worker reports every 2 s
             return {
                 "configured": self.configured,
                 "enabled": self.enabled,
@@ -238,6 +289,12 @@ class GpuWorkerClient:
                 "rtt": round(rtt * 1000) if rtt else None,
                 "up_kbps": round(sum(n for _, n in self._sent) * 8 / 5.0 / 1000),
                 "since": self.online_since,
+                "files_wait": self.files_wait,
+                # checks answered per second, all cameras together
+                "checks": {m: round(meter.rate(), 1) for m, meter in self._done.items()} if online else {},
+                # GPU utilisation % (NVIDIA driver), else the % of time a model batch was running
+                "util": load.get("gpu"),
+                "busy": load.get("busy"),
             }
 
     # ------------------------------------------------------------------ connection thread
@@ -333,6 +390,7 @@ class GpuWorkerClient:
                 if online:
                     self.online_since = None
                 pending, self._pending = self._pending, {}
+                self._ops = {}
             for fut in pending.values():
                 if not fut.done():
                     fut.set_exception(WorkerUnavailable("connection to the GPU worker lost"))
@@ -349,8 +407,16 @@ class GpuWorkerClient:
             if kind == "res":
                 with self._lock:
                     fut = self._pending.pop(msg.get("id"), None)
+                    op = self._ops.pop(msg.get("id"), None)
+                    # a frame checked for smoking is one "smoke" or one "smoke_det" request
+                    meter = self._done.get(_CHECK_OF.get(op, op)) if msg.get("ok") else None
+                    if meter is not None:
+                        meter.add()
                 if fut is not None and not fut.done():
                     fut.set_result(msg)
+            elif kind == "load":
+                with self._lock:
+                    self._load = (time.monotonic(), msg)
             elif kind == "status":
                 with self._lock:
                     self.models = dict(msg.get("models") or {})

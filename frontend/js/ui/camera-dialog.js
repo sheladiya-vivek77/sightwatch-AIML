@@ -7,8 +7,8 @@ import { toast } from './toast.js';
 
 const AI_FIELDS = [
   { field: 'fall_guard_enabled', icon: 'person', title: 'Fall detection', hint: 'Pose model at ~8 fps. Falls, people down, unresponsive persons.' },
-  { field: 'vandalism_enabled', icon: 'shield', title: 'Vandalism detection', hint: 'VideoMAE clip classifier on 16-frame windows.' },
-  { field: 'smoking_enabled', icon: 'smoke', title: 'Smoking detection', hint: 'SigLIP + trained classifier, one frame every 2 s. CPU heavy; uses the main stream.' },
+  { field: 'vandalism_enabled', icon: 'shield', title: 'Vandalism detection', hint: 'VideoMAE on 16-frame clips: one every 1.3 s on this PC, one ending at every frame on a GPU server.' },
+  { field: 'smoking_enabled', icon: 'smoke', title: 'Smoking detection', hint: 'SigLIP + trained classifier: one frame every 2 s on this PC (CPU heavy), every frame a GPU server can take. Uses the main stream.' },
 ];
 
 function sourceOf(url) {

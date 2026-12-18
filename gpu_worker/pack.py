@@ -45,8 +45,9 @@ def _version(dist: str) -> str:
 
 def requirements() -> str:
     """Colab already has torch (with CUDA), numpy, OpenCV and Pillow: add only what is missing, at
-    least the versions SightWatch itself runs, so the model code behaves the same."""
-    lines = ["fastapi>=0.110", "uvicorn[standard]>=0.29"]
+    least the versions SightWatch itself runs, so the model code behaves the same. nvidia-ml-py
+    reads the GPU's utilisation for SightWatch's GPU pill."""
+    lines = ["fastapi>=0.110", "uvicorn[standard]>=0.29", "nvidia-ml-py"]
     for dist in ("transformers", "ultralytics"):
         v = _version(dist)
         lines.append(f"{dist}>={v}" if v else dist)

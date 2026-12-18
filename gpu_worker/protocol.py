@@ -2,15 +2,26 @@
 Wire format between SightWatch and a GPU worker. One WebSocket carries many concurrent requests.
 
   request  (binary)  b"SWR1" | u32 header length | header JSON | blob 0 | blob 1 | ...
-                     header: {"id": int, "op": "vandal" | "smoke", "ttl": seconds, ...,
-                              "sizes": [len(blob 0), ...]}
+                     header: {"id": int, "op": ..., "ttl": seconds, ..., "sizes": [len(blob 0), ...]}
                      ttl = how long SightWatch waits for the answer; a request still queued after
                      that is dropped (code "expired") instead of run
   response (text)    {"t": "res", "id": int, "ok": bool, ...}            (any order: match by id)
   hello    (text)    {"t": "hello", "v": PROTOCOL_VERSION, "gpu": str, "models": {name: state}, ...}
   status   (text)    {"t": "status", "models": {name: state}, ...}       when a model's state changes
 
-Blobs are JPEG images. Model states: loading | ready | error | off.
+Requests (blobs are JPEG images):
+  vandal       one VideoMAE clip. "key" names the camera's frame cache on the worker, "seqs" the
+               clip's 16 frames, "new" the frames sent with this request (one blob each, 224x224:
+               the model's input size), "keep_from" the oldest frame the camera may still use.
+               -> {"p": P(vandalism), "ms", "bs": clips in the GPU batch}
+  smoke        one full-resolution frame -> {"people": [{box, zs, clf, combo}], "ms"}
+  smoke_det    the frame at the person detector's input size -> {"boxes": [[x1, y1, x2, y2, conf]], "ms"}
+  smoke_crops  upper-body crops cut from the full-resolution frame -> {"zs": [..], "clf": [..] | null, "ms"}
+
+Model states: loading | ready | error | off.
+
+v2 (checking every frame): vandal frames stay cached for the camera's whole clip span instead of
+one clip, and smoking can travel as a small frame plus crops (smoke_det + smoke_crops).
 """
 from __future__ import annotations
 
@@ -23,7 +34,7 @@ from urllib.parse import parse_qs, quote, urlsplit, urlunsplit
 import cv2
 import numpy as np
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 MAGIC = b"SWR1"
 _HEAD = struct.Struct("<4sI")
 MAX_HEADER = 64 * 1024
@@ -52,8 +63,14 @@ def unpack_request(data: bytes) -> Tuple[dict, List[memoryview]]:
     return header, blobs
 
 
-def encode_jpeg(bgr: np.ndarray, quality: int) -> bytes:
-    ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+def encode_jpeg(bgr: np.ndarray, quality: int, full_color: bool = False) -> bytes:
+    """full_color: keep the colour at full resolution (4:4:4). JPEG's default (4:2:0) halves it,
+    which shifts the scores of small images (224x224 vandalism frames) much more than the quality
+    setting does."""
+    params = [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)]
+    if full_color and hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR"):    # OpenCV >= 4.5.5
+        params += [int(cv2.IMWRITE_JPEG_SAMPLING_FACTOR), int(cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444)]
+    ok, buf = cv2.imencode(".jpg", bgr, params)
     if not ok:
         raise ValueError("JPEG encoding failed")
     return buf.tobytes()

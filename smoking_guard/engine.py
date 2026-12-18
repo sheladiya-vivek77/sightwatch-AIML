@@ -20,12 +20,23 @@ Thresholds come from the newest bundle's config.json in models/smoking_crop_v*/ 
 If the trained classifier file is missing, the detector falls back to zero-shot only at 0.95
 (the report's best-F1 zero-shot threshold).
 
-With a GPU worker connected (gpu_worker/, e.g. on Google Colab) steps 1-4 run there on a JPEG of the
-full-resolution frame; scores, thresholds and alerts stay here. The CPU models are loaded only if
-the worker is unreachable (and the fallback is on).
+Frames are timed by the stream: a video file's own clock (frame number / fps), a live camera's
+arrival time. So a file is sampled on the same frames every time it plays.
+
+With a GPU server (gpu_worker/, e.g. on Google Colab) steps 1-4 run there, on every frame it can take
+instead of one every 2 s; scores, thresholds and alerts stay here. Step 5's rule is kept: a frame's
+score is averaged with the frame checked 2 s before it. Frames of 1080p and up travel as the
+detector-size frame (960 px, what YOLO shrinks them to anyway), then the people's upper-body crops cut
+here from the full-resolution frame: a third of the bytes of the whole frame, the same pixels for the
+models. Cameras and video files get as many frames as the GPU and the link allow, and the video never
+waits. Settings › "Videos wait for every check" makes video files pause while the GPU catches up
+instead: every frame is checked, so a file gives the same result every time it plays. The CPU models
+are loaded only if the worker is unreachable (and the fallback is on).
 """
 from __future__ import annotations
 
+import bisect
+import math
 import os
 import time
 import queue
@@ -33,7 +44,7 @@ import logging
 import threading
 from collections import deque
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -78,11 +89,17 @@ ZS_FILTER = float(os.getenv("SMOKING_FILTER_THRESHOLD") or _THR[1])
 ZS_ONLY_DETECT = 0.95    # fallback detector threshold when the trained classifier is missing
 ALERT_COOLDOWN_S = float(os.getenv("SMOKING_COOLDOWN_S", "60"))
 FLAG_HOLD_S = 5.0
-# Full-resolution frame sent to the GPU worker every EVERY_S. On 1080p frames q85 is ~516 KB
-# (q90 ~633 KB) and moved the frame score by at most 0.011 vs the raw frame (q90: 0.017, q95: 0.038):
-# compression noise is below the score's own frame-to-frame jitter at all of these settings.
+# Frames for the GPU worker: whole (JPEG q85), or from 1080p up the detector-size frame (q85,
+# ~160 KB) + upper-body crops (q95, ~32 KB each). Higher quality does not bring the scores closer to
+# this PC's: the person boxes move a little with any re-encoding, so the frame score moves ~0.02 on
+# average at q85, q95 and q95 with full-resolution colour alike; the crops' quality moves it ~0.01.
 REMOTE_JPEG_QUALITY = 85
 REMOTE_TIMEOUT_S = 60.0    # see vandalism_guard: waiting beats resending to a slow worker
+REMOTE_CROP_QUALITY = 95   # upper-body crops (two-step upload)
+TWO_STEP_MAX_SCALE = 0.6   # frames YOLO shrinks to 60% or less (1080p: 50%) travel as small frame + crops
+DENSE_MAX_INFLIGHT = 12    # frames one camera may have in flight on the GPU server
+HOLD_BACKLOG = 2           # video files: the video waits while this many frames wait for the GPU
+MAX_RETRIES = 3            # video files: tries per frame when the GPU server reports an error
 
 POS = ["a security camera photo of a person smoking a cigarette",
        "a person holding a lit cigarette to their mouth",
@@ -116,6 +133,15 @@ def upper_body(frame_bgr: np.ndarray, box) -> np.ndarray:
     cx1, cx2 = max(0, int(x1 - 0.15 * w)), min(W, int(x2 + 0.15 * w))
     cy1, cy2 = max(0, int(y1 - 0.05 * h)), min(H, int(y1 + 0.60 * h))
     return cv2.cvtColor(frame_bgr[cy1:cy2, cx1:cx2], cv2.COLOR_BGR2RGB)
+
+
+def det_size(w: int, h: int) -> Tuple[int, int, float]:
+    """(width, height, scale) YOLO's letterbox shrinks a w x h frame to at imgsz DET_IMGSZ (it uses
+    Python's round() and cv2.INTER_LINEAR). Frames already that small are left as they are."""
+    r = min(DET_IMGSZ / h, DET_IMGSZ / w)
+    if r >= 1.0:
+        return w, h, 1.0
+    return max(round(w * r), 1), max(round(h * r), 1), r
 
 
 def _find_yolo() -> str:
@@ -190,13 +216,69 @@ class SmokingModel:
         self.coef, self.intercept = clf if clf else (None, 0.0)
         self.has_classifier = clf is not None
         self.detect_threshold = COMBO_DETECT if self.has_classifier else ZS_ONLY_DETECT
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()        # this PC: one frame at a time
+        self._det_lock = threading.Lock()    # the person detector is not thread-safe
+        self._px = self._pixel_setup()
         log.info("Smoking model ready on %s (classifier: %s)", self.device,
                  "yes" if self.has_classifier else "NO - zero-shot only")
 
     @staticmethod
     def _as_tensor(out):
         return out.pooler_output if hasattr(out, "pooler_output") else out
+
+    def _pixel_setup(self):
+        """SigLIP's image processor, done directly: the processor's own resize (torchvision bicubic
+        on uint8, on the CPU) and normalisation give the same numbers without its per-call overhead,
+        and the GPU worker can resize on CPU threads and normalise on the GPU. (Resizing on the GPU
+        differs by up to 16 levels at sharp edges, enough to move a score by 0.07.)
+        None: unusual processor settings, use the processor itself."""
+        torch = self.torch
+        try:
+            import torchvision.transforms.v2.functional as tvF
+            from transformers.image_processing_backends import TorchvisionBackend
+
+            ip = self.sigp.image_processor
+            size = ip.size
+            if not (isinstance(ip, TorchvisionBackend) and int(ip.resample) == 3 and ip.do_resize
+                    and ip.do_rescale and ip.do_normalize and size.height and size.width
+                    and not getattr(ip, "do_center_crop", False) and not getattr(ip, "do_pad", False)):
+                return None
+            # the processor's fused rescale + normalise: (x - mean / rescale) / (std / rescale)
+            mean = torch.tensor(ip.image_mean) * (1.0 / ip.rescale_factor)
+            std = torch.tensor(ip.image_std) * (1.0 / ip.rescale_factor)
+            return (tvF, [int(size.height), int(size.width)],
+                    mean.view(1, -1, 1, 1).to(self.device), std.view(1, -1, 1, 1).to(self.device))
+        except Exception:
+            log.debug("SigLIP processor fast path unavailable", exc_info=True)
+            return None
+
+    def prepare_crops(self, crops_rgb: List[np.ndarray]):
+        """Upper-body crops (RGB) -> SigLIP input on the CPU: uint8 [n, 3, 384, 384], resized as the
+        processor resizes (the processor's float output if its settings are unusual). Thread-safe."""
+        if self._px is None:
+            return self.sigp(images=[pad_square(c) for c in crops_rgb], return_tensors="pt")["pixel_values"]
+        torch, (tvF, size) = self.torch, self._px[:2]
+        return torch.stack([tvF.resize(torch.from_numpy(pad_square(c)).permute(2, 0, 1).contiguous(), size,
+                                       interpolation=tvF.InterpolationMode.BICUBIC, antialias=True)
+                            for c in crops_rgb])
+
+    def _embed(self, x):
+        """prepare_crops() output -> (zero_shot[n], image features[n, d])"""
+        torch = self.torch
+        x = x.to(self.device, non_blocking=True)
+        if x.dtype == torch.uint8:
+            x = (x.to(torch.float32) - self._px[2]) / self._px[3]
+        img = self._as_tensor(self.sig.get_image_features(pixel_values=x.to(self.dtype))).float()
+        img = img / img.norm(dim=-1, keepdim=True)
+        p = ((img @ self.txt.T) * self.logit_scale + self.logit_bias).softmax(-1)
+        return p[:, :len(POS)].sum(-1).cpu().numpy(), img.cpu().numpy()
+
+    def _classify(self, zs: np.ndarray, feats: np.ndarray):
+        if not self.has_classifier:
+            return zs, None
+        # the notebook stores/feeds features as float16 -> float32; do the same for identical scores
+        F = feats.astype(np.float16).astype(np.float32)
+        return zs, 1.0 / (1.0 + np.exp(-(F @ self.coef + self.intercept)))
 
     def score_crops(self, crops_rgb: List[np.ndarray], bs: int = 16):
         """-> (zero_shot[n], classifier[n] or None)"""
@@ -206,27 +288,56 @@ class SmokingModel:
     def _score_crops(self, crops_rgb: List[np.ndarray], bs: int):
         zs, feats = [], []
         for i in range(0, len(crops_rgb), bs):
-            px = self.sigp(images=[pad_square(c) for c in crops_rgb[i:i + bs]],
-                           return_tensors="pt")["pixel_values"].to(self.device, self.dtype)
-            img = self._as_tensor(self.sig.get_image_features(pixel_values=px)).float()
-            img = img / img.norm(dim=-1, keepdim=True)
-            p = ((img @ self.txt.T) * self.logit_scale + self.logit_bias).softmax(-1)
-            zs.append(p[:, :len(POS)].sum(-1).cpu().numpy())
-            feats.append(img.cpu().numpy())
-        zs = np.concatenate(zs)
-        if not self.has_classifier:
-            return zs, None
-        # the notebook stores/feeds features as float16 -> float32; do the same for identical scores
-        F = np.concatenate(feats).astype(np.float16).astype(np.float32)
-        clf = 1.0 / (1.0 + np.exp(-(F @ self.coef + self.intercept)))
-        return zs, clf
+            z, f = self._embed(self.prepare_crops(crops_rgb[i:i + bs]))
+            zs.append(z)
+            feats.append(f)
+        return self._classify(np.concatenate(zs), np.concatenate(feats))
+
+    def score_prepared(self, prepared: list, bs: int = 32):
+        """score_crops() for crops prepare_crops() already made (the GPU worker's batches, which
+        hold the people of many frames)."""
+        torch = self.torch
+        x = prepared[0] if len(prepared) == 1 else torch.cat(prepared)
+        zs, feats = [], []
+        with torch.inference_mode():
+            for i in range(0, len(x), bs):
+                z, f = self._embed(x[i:i + bs])
+                zs.append(z)
+                feats.append(f)
+        return self._classify(np.concatenate(zs), np.concatenate(feats))
+
+    def _predict(self, frames):
+        with self._det_lock:
+            return self.det.predict(frames, classes=[0], conf=DET_CONF, imgsz=DET_IMGSZ,
+                                    device=0 if self.device == "cuda" else "cpu", verbose=False)
+
+    @staticmethod
+    def _boxes(res) -> List[List[float]]:
+        xyxy = res.boxes.xyxy.cpu().numpy()
+        conf = res.boxes.conf.cpu().numpy()
+        return [[float(v) for v in b] + [float(c)] for b, c in zip(xyxy, conf)]
+
+    def detect(self, frame_bgr: np.ndarray) -> List[List[float]]:
+        """People in the frame -> [[x1, y1, x2, y2, conf]] in its own pixels (all sizes)."""
+        with self._lock, self.torch.inference_mode():
+            return self._boxes(self._predict(frame_bgr)[0])
+
+    def detect_many(self, frames_bgr: List[np.ndarray]) -> List[List[List[float]]]:
+        """detect() on several frames in one model call (the GPU worker's batches). Give it frames
+        of one size: YOLO pads a batch of mixed sizes to a square, which moves the boxes a little."""
+        with self.torch.inference_mode():
+            return [self._boxes(r) for r in self._predict(list(frames_bgr))]
+
+    def score_people(self, crops_rgb: List[np.ndarray]):
+        """score_crops() for the GPU worker's crop requests (one model call at a time)."""
+        with self._lock:
+            return self.score_crops(crops_rgb)
 
     def score_frame(self, frame_bgr: np.ndarray) -> List[Dict]:
         """Every person in the frame -> {box, zs, clf, combo}."""
         torch = self.torch
         with self._lock, torch.inference_mode():
-            res = self.det.predict(frame_bgr, classes=[0], conf=DET_CONF, imgsz=DET_IMGSZ,
-                                   device=0 if self.device == "cuda" else "cpu", verbose=False)[0]
+            res = self._predict(frame_bgr)[0]
             boxes = [b for b in res.boxes.xyxy.cpu().numpy() if b[3] - b[1] >= MIN_PERSON_H]
             if not boxes:
                 return []
@@ -323,12 +434,36 @@ def score_clip(path: str, model: Optional[SmokingModel] = None) -> dict:
             "model_version": version}
 
 
+class _Frame:
+    """A frame on its way through the GPU server: "full" (one request), or "det" then "crops"."""
+
+    __slots__ = ("t", "frame", "gen", "sent", "req", "stage", "scale", "boxes", "people",
+                 "answer_at", "done_at", "ms", "q", "tries")
+
+    def __init__(self, t: float, frame: np.ndarray, gen: int) -> None:
+        self.t, self.frame, self.gen = t, frame, gen
+        self.sent = time.monotonic()
+        self.req = None
+        self.stage = ""                 # full | det | crops | done | failed
+        self.scale = (1.0, 1.0)
+        self.boxes: List[List[float]] = []
+        self.people: List[Dict] = []
+        self.answer_at: Optional[float] = None
+        self.done_at: Optional[float] = None
+        self.ms = 0.0
+        self.q: Optional[float] = None      # s it waited in the worker's queues (None: not reported)
+        self.tries = 0
+
+
 class CameraSmokingProcessor:
     """Per-camera live smoking detector. Same submit/annotate interface as the other processors."""
 
     def __init__(self, camera_id: str, on_alert_callback: Optional[Callable[[dict], None]] = None):
+        from gpu_worker.dense import Meter
+
         self.camera_id = camera_id
         self.on_alert_callback = on_alert_callback
+        self.source_is_file = False    # set by the camera: a video file may wait for the GPU server
         self.enabled = False
         self.is_running = False
         self.status = "off"            # off | loading | ready | waiting (for the GPU worker) | error
@@ -336,12 +471,28 @@ class CameraSmokingProcessor:
         self.threshold = COMBO_DETECT
         self.backend: Optional[str] = None   # where frames are scored: "gpu" (worker) | "cpu"
         self.gpu_ms = 0.0                    # model time on the worker (last_infer_ms adds the network)
+        self.checks = Meter()                # frames scored per second
+        self.progress = 0                    # frames scored so far (a video file waits on this)
         self._warned_ts = 0.0
 
+        # sampling on this PC: one frame every EVERY_S on the stream's clock
+        self._t0 = 0.0
+        self._n = 0
+        self._next_t: Optional[float] = None
         self._in_queue: queue.Queue = queue.Queue(maxsize=1)
-        self._last_sample_ts = 0.0
         self._zs_hist: deque = deque(maxlen=ROLL)
         self._cb_hist: deque = deque(maxlen=ROLL)
+
+        # every frame on the GPU server
+        self._dense = False
+        self._dlock = threading.Lock()
+        self._gen = 0                        # bumped by reset(): answers for older frames are ignored
+        self._pending: deque = deque()       # (stream time, frame) not sent yet
+        self._inflight: deque = deque()      # _Frame, in the order they were sent
+        self._hist: List[Tuple[float, float, float]] = []   # (t, zs, combo) of scored frames
+        self._wake = threading.Event()
+        self._share = None                   # requests in flight: this camera's share of the GPU server
+
         self.zs = 0.0
         self.combo = 0.0
         self.last_infer_ms = 0.0
@@ -349,8 +500,9 @@ class CameraSmokingProcessor:
         self._people: List[Dict] = []
         self._people_wh = (1, 1)
         self._people_ts = 0.0
+        self._shown_t = -math.inf      # stream time of the frame on screen
         self._last_hit_ts = 0.0
-        self._last_alert_ts = 0.0
+        self._last_alert_t = -math.inf  # stream time of the last alert (cooldown)
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
@@ -367,6 +519,7 @@ class CameraSmokingProcessor:
     def stop(self):
         self.is_running = False
         self._stop_event.set()
+        self._wake.set()
 
     def set_enabled(self, enabled: bool):
         self.enabled = enabled
@@ -377,12 +530,26 @@ class CameraSmokingProcessor:
             self.reset()
 
     def reset(self):
+        """Clear scores, boxes and the alert cooldown (video loop/restart or disable): each play of
+        a video file is checked as if it were the first."""
         with self._lock:
             self._zs_hist.clear(); self._cb_hist.clear()
             self.zs = self.combo = 0.0
             self._people = []
             self._last_hit_ts = 0.0
+            self._last_alert_t = -math.inf
+            self._next_t = None
+            self._hist = []
+            self._shown_t = -math.inf
+        with self._dlock:
+            self._gen += 1
+            self._pending.clear()
+        try:
+            self._in_queue.get_nowait()
+        except queue.Empty:
+            pass
         self.version += 1
+        self._wake.set()
 
     def get_info(self) -> dict:
         return {
@@ -426,15 +593,45 @@ class CameraSmokingProcessor:
         }
 
     # ---------- camera thread side ----------
+    def _hold_mode(self) -> bool:
+        """Every frame of a video file, the video waiting for the GPU server if need be (Settings ›
+        "Videos wait for every check"; off by default: videos play smoothly)."""
+        if not self.source_is_file:
+            return False
+        from gpu_worker.client import gpu
+
+        return gpu.files_wait
+
+    def _due(self, ts: float) -> bool:
+        nxt = self._next_t
+        return nxt is None or ts >= nxt - 1e-6 or ts < self._t0
+
+    def _take(self, ts: float) -> None:
+        """Next sample one EVERY_S later (the notebook's k % 6 at 3 FPS); a gap longer than that
+        (a stalled stream, a seek) starts the schedule again."""
+        if self._next_t is None or ts < self._t0 or ts - self._next_t > EVERY_S:
+            self._t0, self._n = ts, 0
+        self._n += 1
+        self._next_t = self._t0 + self._n * EVERY_S
+
     def accepts(self, ts: float) -> bool:
         """Would submit_frame() take this frame? (lets the camera skip work otherwise)"""
-        return self.enabled and self.is_running and ts - self._last_sample_ts >= EVERY_S
+        return self.enabled and self.is_running and (self._dense or self._due(ts))
 
     def submit_frame(self, frame_bgr: np.ndarray, ts: float):
-        """Pass the FULL-resolution frame: cigarettes are only a few pixels wide."""
-        if not self.enabled or not self.is_running or ts - self._last_sample_ts < EVERY_S:
+        """Pass the FULL-resolution frame: cigarettes are only a few pixels wide. ts: stream time."""
+        if not self.enabled or not self.is_running:
             return
-        self._last_sample_ts = ts
+        if self._dense:
+            with self._dlock:
+                if not self._hold_mode():
+                    self._pending.clear()        # live: only the newest frame waits for a slot
+                self._pending.append((ts, frame_bgr))
+            self._wake.set()
+            return
+        if not self._due(ts):
+            return
+        self._take(ts)
         try:
             self._in_queue.get_nowait()
         except queue.Empty:
@@ -443,6 +640,21 @@ class CameraSmokingProcessor:
             self._in_queue.put_nowait((frame_bgr.copy(), ts))
         except queue.Full:
             pass
+
+    def holding(self) -> bool:
+        """Should a video file wait before its next frame? (frames are waiting for the GPU server)"""
+        return self._dense and self._hold_mode() and len(self._pending) >= HOLD_BACKLOG
+
+    def drained(self) -> bool:
+        """Every frame handed over so far has been checked (or there is nothing to wait for)."""
+        if not self._dense or not self._hold_mode():
+            return True
+        return not (self._pending or self._inflight)
+
+    def skip_backlog(self) -> None:
+        """The GPU server stopped answering: let the video go on without these frames."""
+        with self._dlock:
+            self._pending.clear()
 
     def _flag_hold_s(self) -> float:
         # A new score arrives every max(EVERY_S, inference time) seconds, and CPU scoring can
@@ -509,8 +721,7 @@ class CameraSmokingProcessor:
             self.version += 1
 
     def _worker_loop(self):
-        from gpu_worker.client import WorkerError, WorkerUnavailable, gpu
-        from gpu_worker.protocol import encode_jpeg
+        from gpu_worker.client import gpu
 
         local: Optional[SmokingModel] = None       # this PC's models: loaded only when they are needed
         local_error: Optional[str] = None
@@ -541,6 +752,14 @@ class CameraSmokingProcessor:
                 self.threshold = local.detect_threshold if be == "cpu" else _remote_threshold(gpu)
                 self._set_status("ready")
 
+            if be == "gpu":
+                try:
+                    self._run_dense(gpu, local_ready=local is not None)
+                except Exception:
+                    log.exception("[%s] smoking checks on the GPU server failed", self.camera_id)
+                    self._stop_event.wait(1.0)
+                continue
+
             try:
                 frame, ts = self._in_queue.get(timeout=0.5)
             except queue.Empty:
@@ -549,25 +768,15 @@ class CameraSmokingProcessor:
                 continue
             t0 = time.time()
             try:
-                if be == "gpu":
-                    res = gpu.call("smoke", [encode_jpeg(frame, REMOTE_JPEG_QUALITY)],
-                                   timeout=REMOTE_TIMEOUT_S)
-                    people = res.get("people") or []
-                    self.gpu_ms = float(res.get("ms") or 0.0)
-                else:
-                    people = local.score_frame(frame)
-                    self.gpu_ms = 0.0
-            except (WorkerUnavailable, WorkerError) as e:
-                now = time.time()
-                if now - self._warned_ts >= 30:
-                    self._warned_ts = now
-                    log.warning("[%s] smoking check on the GPU server failed: %s", self.camera_id, e)
-                continue
+                people = local.score_frame(frame)
+                self.gpu_ms = 0.0
             except Exception:
                 log.exception("[%s] smoking inference failed", self.camera_id)
                 self._stop_event.wait(1.0)
                 continue
             self.last_infer_ms = (time.time() - t0) * 1000
+            self.checks.add()
+            self.progress += 1
             z, c = frame_scores(people)
             with self._lock:
                 self._people, self._people_ts = people, time.time()
@@ -577,14 +786,225 @@ class CameraSmokingProcessor:
                 self.combo = float(np.mean(self._cb_hist))
             self.version += 1
             if self.combo >= self.threshold:
-                self._on_hit(frame, people)
+                self._on_hit(frame, people, ts)
 
-    def _on_hit(self, frame: np.ndarray, people: List[Dict]):
+    # ---------- every frame on the GPU server ----------
+    def _run_dense(self, gpu, local_ready: bool) -> None:
+        """Score frames on the GPU server until it stops being the place to run them."""
+        from gpu_worker.client import WorkerUnavailable
+        from gpu_worker.dense import share
+
+        with self._dlock:
+            self._pending.clear()
+            self._dense = True
+        with self._lock:
+            self._hist = []
+            self._shown_t = -math.inf
+        self._share = share("smoke", DENSE_MAX_INFLIGHT)
+        self.checks.reset()
+        try:
+            while not self._stop_event.is_set() and self.enabled:
+                if gpu.choose("smoke", local_ready=local_ready) != "gpu":
+                    break
+                self.threshold = _remote_threshold(gpu)
+                self._wake.wait(0.05)
+                self._wake.clear()
+                if not self._dense_collect(gpu):
+                    break
+                try:
+                    self._dense_send(gpu)
+                except WorkerUnavailable:
+                    break
+        finally:
+            with self._dlock:
+                self._dense = False
+                self._pending.clear()
+            for f in self._inflight:
+                if f.req is not None:
+                    gpu.abandon(f.req)
+            self._inflight.clear()
+            self._share.leave(self.camera_id)
+
+    def _dense_send(self, gpu) -> None:
+        while len(self._inflight) < self._share.allowed(self.camera_id, len(self._inflight)):
+            with self._dlock:
+                if not self._pending:
+                    return
+                t, frame = self._pending.popleft()
+                gen = self._gen
+            f = _Frame(t, frame, gen)
+            self._start(gpu, f)
+            self._inflight.append(f)
+
+    def _submit(self, gpu, f: _Frame, op: str, blobs: List[bytes]) -> None:
+        req = gpu.submit(op, blobs, ttl=REMOTE_TIMEOUT_S)
+        f.req, f.answer_at = req, None
+        req.future.add_done_callback(lambda _fut, fr=f, req=req: self._answered(fr, req))
+
+    def _answered(self, f: _Frame, req) -> None:
+        if f.req is req:                         # not a late answer to an earlier request
+            f.answer_at = time.monotonic()
+        self._wake.set()
+
+    def _start(self, gpu, f: _Frame) -> None:
+        """First request for a frame: the whole frame, or (1080p and up) the detector-size frame."""
+        from gpu_worker.protocol import encode_jpeg
+
+        h, w = f.frame.shape[:2]
+        dw, dh, r = det_size(w, h)
+        if r <= TWO_STEP_MAX_SCALE:
+            small = cv2.resize(f.frame, (dw, dh), interpolation=cv2.INTER_LINEAR)
+            f.scale = (w / dw, h / dh)
+            f.stage = "det"
+            self._submit(gpu, f, "smoke_det", [encode_jpeg(small, REMOTE_JPEG_QUALITY)])
+        else:
+            f.stage = "full"
+            self._submit(gpu, f, "smoke", [encode_jpeg(f.frame, REMOTE_JPEG_QUALITY)])
+
+    def _advance(self, gpu, f: _Frame) -> bool:
+        """The worker answered f's current request: move it on. False when the connection dropped."""
+        from gpu_worker.client import WorkerError, WorkerUnavailable
+        from gpu_worker.protocol import encode_jpeg
+
+        try:
+            res = gpu.result(f.req)
+        except WorkerUnavailable:
+            f.stage = "failed"
+            return False
+        except WorkerError as e:
+            f.stage = "failed"
+            self._warn_remote(e)
+            return True
+        f.ms += float(res.get("ms") or 0.0)
+        if res.get("q") is not None:
+            f.q = (f.q or 0.0) + float(res["q"]) / 1000
+        if f.stage == "full":
+            f.people = res.get("people") or []
+        elif f.stage == "det":
+            sx, sy = f.scale
+            boxes = [[b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy] for b in res.get("boxes") or []]
+            f.boxes = [b for b in boxes if b[3] - b[1] >= MIN_PERSON_H]
+            if f.boxes:                           # second step: the people, at full resolution
+                blobs = [encode_jpeg(cv2.cvtColor(upper_body(f.frame, b), cv2.COLOR_RGB2BGR),
+                                     REMOTE_CROP_QUALITY) for b in f.boxes]
+                f.stage = "crops"
+                try:
+                    self._submit(gpu, f, "smoke_crops", blobs)
+                except WorkerUnavailable:
+                    f.stage = "failed"
+                    return False
+                return True
+            f.people = []
+        elif f.stage == "crops":
+            zs, clf = res.get("zs") or [], res.get("clf")
+            if len(zs) != len(f.boxes):
+                f.stage = "failed"
+                return True
+            f.people = []
+            for i, b in enumerate(f.boxes):
+                c = None if clf is None else float(clf[i])
+                z = float(zs[i])
+                f.people.append({"box": b, "zs": z, "clf": c, "combo": z if c is None else (z + c) / 2})
+        f.stage = "done"
+        f.done_at = f.answer_at or time.monotonic()
+        return True
+
+    def _resend(self, gpu, f: _Frame) -> bool:
+        """Video files: score a frame the worker failed again, in its place (later frames wait for
+        it), so a hiccup on the server does not change the results. False: give up on the frame."""
+        if f.gen != self._gen or not self._hold_mode() or f.tries >= MAX_RETRIES:
+            return False
+        f.tries += 1
+        f.boxes, f.people, f.ms, f.q, f.done_at = [], [], 0.0, None, None
+        f.sent = time.monotonic()
+        self._start(gpu, f)                      # raises WorkerUnavailable
+        return True
+
+    def _dense_collect(self, gpu) -> bool:
+        """Move frames through their requests; apply finished ones in the order they were sent.
+        False when the connection dropped."""
+        from gpu_worker.client import WorkerUnavailable
+
+        now = time.monotonic()
+        alive = True
+        for f in self._inflight:
+            if f.stage in ("done", "failed"):
+                continue
+            if f.answer_at is not None:
+                alive = self._advance(gpu, f) and alive
+            elif now - f.req.sent > REMOTE_TIMEOUT_S:
+                gpu.abandon(f.req)                   # no answer: give up on this frame
+                f.stage = "failed"
+        while self._inflight and self._inflight[0].stage in ("done", "failed"):
+            f = self._inflight[0]
+            if f.stage == "failed":                  # again in its place, or give up on it
+                if not alive:                        # the connection dropped: the loop restarts
+                    break
+                self._share.on_failure()
+                try:
+                    if self._resend(gpu, f):
+                        break
+                except WorkerUnavailable:
+                    return False
+                self._inflight.popleft()
+                continue
+            self._inflight.popleft()
+            latency = f.done_at - f.sent
+            self._share.on_answer(latency, f.q)
+            if f.gen != self._gen:
+                continue
+            self.last_infer_ms = latency * 1000
+            self.gpu_ms = f.ms
+            self.checks.add()
+            self.progress += 1
+            self._on_dense_frame(f)
+        return alive
+
+    def _on_dense_frame(self, f: _Frame) -> None:
+        """A frame at stream time t was scored: average it with the frame scored nearest to 2 s
+        before it (the notebook's 2-frame rolling mean, applied at every frame)."""
+        z, c = frame_scores(f.people)
+        with self._lock:
+            hist = self._hist
+            target, best = f.t - EVERY_S, None
+            for ht, hz, hc in reversed(hist):
+                if ht >= f.t:
+                    continue
+                if best is None or abs(ht - target) < abs(best[0] - target):
+                    best = (ht, hz, hc)
+                if ht < target:
+                    break
+            if best is not None and abs(best[0] - target) > EVERY_S:
+                best = None                          # nothing near 2 s before (e.g. after a gap)
+            bisect.insort(hist, (f.t, z, c))
+            while hist and hist[0][0] < hist[-1][0] - 3 * EVERY_S:
+                hist.pop(0)
+            zs = z if best is None else (z + best[1]) / 2
+            combo = c if best is None else (c + best[2]) / 2
+            if f.t < self._shown_t:                  # an older frame answered late: history only
+                return
+            self._shown_t = f.t
+            self._people, self._people_ts = f.people, time.time()
+            self._people_wh = (f.frame.shape[1], f.frame.shape[0])
+            self.zs, self.combo = zs, combo
+        self.version += 1
+        if combo >= self.threshold:
+            self._on_hit(f.frame, f.people, f.t)
+
+    def _warn_remote(self, e: Exception):
+        now = time.time()
+        if now - self._warned_ts >= 30:
+            self._warned_ts = now
+            log.warning("[%s] smoking check on the GPU server failed: %s", self.camera_id, e)
+
+    def _on_hit(self, frame: np.ndarray, people: List[Dict], t: float):
+        """t: the frame's stream time (the alert cooldown runs on it, so a video file alerts at the
+        same moments every time it plays)."""
         now = time.time()
         self._last_hit_ts = now
-        if now - self._last_alert_ts < ALERT_COOLDOWN_S:
+        if t - self._last_alert_t < ALERT_COOLDOWN_S:
             return
-        self._last_alert_ts = now
+        self._last_alert_t = t
         snap = None
         try:
             out_dir = ROOT_DIR / "output" / "smoking" / self.camera_id

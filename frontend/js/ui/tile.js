@@ -21,6 +21,16 @@ const STATE_LABEL = {
   STOPPED: 'Starting…',
 };
 
+/** How many of a camera's frames a model checks: chk = checks per second, fps = the camera's frame rate.
+ *  -> {short: 'every frame' | '1 in 3', long: tooltip line} or null. */
+function coverage(chk, fps) {
+  if (!chk || !fps) return null;
+  const n = fps / chk;
+  if (n <= 1.15) return { short: 'every frame', long: `Checks every frame (${chk.toFixed(chk < 10 ? 1 : 0)} a second)` };
+  const k = Math.round(n);
+  return { short: `1 in ${k}`, long: `Checks 1 frame in ${k} (${chk.toFixed(chk < 10 ? 1 : 0)} of ${fps.toFixed(0)} a second)` };
+}
+
 export class Tile {
   /** ctx: {onFocus(id), isFocused(id), onEdit(id), prefs()} */
   constructor(cam, ctx) {
@@ -146,8 +156,8 @@ export class Tile {
 
     const ai = st.ai || {};
     this._chip(this.chips.fall, ai.fall, () => 'Fall', 'fall');
-    this._chip(this.chips.vandal, ai.vandal, (a) => `Vandalism ${num(a.p)}`, 'vandal');
-    this._chip(this.chips.smoke, ai.smoke, (a) => `Smoking ${num(a.c)}`, 'smoke');
+    this._chip(this.chips.vandal, ai.vandal, (a) => `Vandalism ${num(a.p)}`, 'vandal', st.fps);
+    this._chip(this.chips.smoke, ai.smoke, (a) => `Smoking ${num(a.c)}`, 'smoke', st.fps);
     for (const k of ['fall', 'vandal', 'smoke']) {
       const a = ai[k];
       toggleClass(this.aiBtns[k], 'loading', !!(a && a.on && (a.st === 'loading' || a.st === 'waiting')));
@@ -156,7 +166,7 @@ export class Tile {
     this._renderStats();
   }
 
-  _chip(el, a, text, kind) {
+  _chip(el, a, text, kind, fps) {
     const on = !!(a && a.on);
     setHidden(el, !on);
     if (!on) return;
@@ -182,11 +192,14 @@ export class Tile {
       if (a.flag || (score != null && a.thr && score >= a.thr)) cls += ' danger';
       else if (score != null && a.thr && score >= a.thr * 0.6) cls += ' warn';
       else cls += ' ok';
+      const cov = coverage(a.chk, fps);
       if (a.be === 'gpu') {
         cls += ' gpu';
-        el.title = a.ms ? `On the GPU server: ${a.ms} ms per check (model ${a.gms || 0} ms, the rest is network)` : 'On the GPU server';
+        if (cov) label += ` · ${cov.short}`;
+        el.title = [a.ms ? `On the GPU server: ${a.ms} ms per check (model ${a.gms || 0} ms, the rest is network)` : 'On the GPU server',
+          cov && cov.long].filter(Boolean).join('\n');
       } else {
-        el.title = a.ms ? `On this PC: ${a.ms} ms per check` : '';
+        el.title = [a.ms ? `On this PC: ${a.ms} ms per check` : '', cov && cov.long].filter(Boolean).join('\n');
       }
     }
     if (el.className !== cls) el.className = cls;
@@ -211,7 +224,8 @@ export class Tile {
     const st = this.serverState;
     const cs = this.clientStats;
     const parts = [];
-    if (st && st.fps) parts.push(`${st.fps.toFixed(0)} fps`);
+    // a video file waiting for the GPU server to check every frame plays slower: say why
+    if (st && st.fps) parts.push(`${st.fps.toFixed(0)} fps${st.ai_wait ? ' (checking every frame)' : ''}`);
     if (cs && cs.srcW) {
       parts.push(cs.w && cs.w !== cs.srcW ? `${cs.srcW}×${cs.srcH} → ${cs.w}w` : `${cs.srcW}×${cs.srcH}`);
     } else if (st && st.res && st.res[0]) {

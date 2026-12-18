@@ -165,6 +165,7 @@ class GpuWorkerPayload(BaseModel):
     token: Optional[str] = None      # the access key on its own; omitted or "" keeps the saved one
     enabled: Optional[bool] = None   # "Use a GPU server" switch; on without a URL -> this PC until one is set
     fallback: Optional[bool] = None
+    files_wait: Optional[bool] = None   # video files wait for the GPU server, so every frame is checked
 
 
 class OrderPayload(BaseModel):
@@ -430,7 +431,8 @@ def update_gpu_worker(payload: GpuWorkerPayload):
             worker_ws_url(url)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
-    fleet.set_gpu_worker(url=url, token=token, enabled=payload.enabled, fallback=payload.fallback)
+    fleet.set_gpu_worker(url=url, token=token, enabled=payload.enabled, fallback=payload.fallback,
+                         files_wait=payload.files_wait)
     status = gpu.status()
     events.publish_threadsafe({"t": "gpu", "gpu": status})
     return status
