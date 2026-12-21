@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0a0d12">
+  <title>Label studio · SightWatch</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Cpath d='M7 16s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6z' fill='none' stroke='white' stroke-width='2'/%3E%3Ccircle cx='16' cy='16' r='2.6' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/ui/css/app.css">
+  <link rel="stylesheet" href="/ui/css/label.css">
+  <script type="module" src="/ui/js/label/main.js"></script>
+</head>
+<body>
+  <div class="lab" id="lab">
+    <header class="topbar">
+      <div class="topbar-left">
+        <a class="brand" href="/" aria-label="SightWatch live view">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span class="brand-name">SightWatch</span>
+        </a>
+        <span class="lab-title">Label studio</span>
+        <select class="select sm lab-project" id="projectSel" aria-label="Project" hidden></select>
+        <button class="icon-btn sm" id="projectMenuBtn" title="Project options" aria-label="Project options" hidden></button>
+        <button class="btn sm" id="newProjectBtn"></button>
+        <span class="lab-save" id="saveState" aria-live="polite"></span>
+      </div>
+      <div class="topbar-right">
+        <button class="icon-btn" id="helpBtn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts"></button>
+        <a class="btn ghost" href="/" id="liveLink"></a>
+        <button class="btn primary" id="exportBtn" disabled></button>
+      </div>
+    </header>
+
+    <div class="lab-body" id="labBody" hidden>
+      <aside class="lab-side lab-left" aria-label="Videos and images">
+        <div class="lab-sec-head">
+          <h3>Media</h3>
+          <span class="muted" id="mediaCount"></span>
+          <span class="spacer"></span>
+          <button class="btn xs" id="addMediaBtn"></button>
+        </div>
+        <div class="media-list" id="mediaList"></div>
+      </aside>
+
+      <main class="lab-main">
+        <div class="stage-wrap" id="stageWrap">
+          <div class="media-box" id="mediaBox">
+            <video id="video" muted playsinline preload="auto"></video>
+            <img id="frameImg" alt="" draggable="false">
+            <canvas id="boxCanvas"></canvas>
+          </div>
+          <div class="stage-badge" id="stageBadge" hidden></div>
+          <button class="zoom-badge" id="zoomBadge" hidden title="Click or press 0 to fit the picture"></button>
+          <div class="stage-empty" id="stageEmpty" hidden></div>
+        </div>
+
+        <div class="transport" id="transport">
+          <button class="icon-btn sm" id="stepBackBtn" title="Previous frame (←)" aria-label="Previous frame"></button>
+          <button class="icon-btn" id="playBtn" title="Play / pause (Space)" aria-label="Play"></button>
+          <button class="icon-btn sm" id="stepFwdBtn" title="Next frame (→)" aria-label="Next frame"></button>
+          <span class="tp-time mono" id="timeLabel">0:00.00 / 0:00.00</span>
+          <span class="tp-frame mono muted" id="frameLabel"></span>
+          <span class="spacer"></span>
+          <div class="skip-group" role="group" aria-label="Skip">
+            <button class="btn sm" id="skipBackBtn" title="Skip back (Shift+←)">−1 s</button>
+            <select class="select sm" id="skipSel" title="How far the skip buttons and Shift+← / Shift+→ jump" aria-label="Skip size">
+              <option value="f5">5 frames</option><option value="f10">10 frames</option><option value="f15">15 frames</option>
+              <option value="s0.25">0.25 s</option><option value="s0.5">0.5 s</option><option value="s1">1 s</option>
+              <option value="s2">2 s</option><option value="s3">3 s</option><option value="s5">5 s</option><option value="s10">10 s</option>
+            </select>
+            <button class="btn sm" id="skipFwdBtn" title="Skip forward (Shift+→)">+1 s</button>
+          </div>
+          <label class="carry-toggle" title="When you step or skip to a frame with no boxes yet, the boxes of the frame you came from are copied there for you to adjust (Ctrl+Z removes them). Shortcut: C">
+            <input type="checkbox" id="carryChk"> Copy boxes forward
+          </label>
+          <select class="select sm" id="rateSel" title="Playback speed" aria-label="Playback speed">
+            <option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option>
+            <option value="2">2×</option><option value="4">4×</option>
+          </select>
+          <div class="tl-zoom" title="Timeline zoom (Ctrl + mouse wheel on the timeline)">
+            <button class="icon-btn sm" id="zoomOutBtn" aria-label="Zoom timeline out">−</button>
+            <span class="mono muted" id="zoomLabel">1×</span>
+            <button class="icon-btn sm" id="zoomInBtn" aria-label="Zoom timeline in">+</button>
+          </div>
+        </div>
+
+        <div class="timeline" id="timeline"></div>
+
+        <div class="trim-bar" id="trimBar">
+          <span class="trim-icon" aria-hidden="true"></span>
+          <span class="trim-mode" id="trimMode"></span>
+          <button class="btn sm" id="markInBtn" title="Clip starts here (I)">Start <kbd>I</kbd></button>
+          <span class="mono trim-val" id="inLabel">–</span>
+          <button class="btn sm" id="markOutBtn" title="Clip ends here (O)">End <kbd>O</kbd></button>
+          <span class="mono trim-val" id="outLabel">–</span>
+          <span class="muted mono" id="durLabel"></span>
+          <span class="trim-cls" id="trimCls"></span>
+          <span class="spacer"></span>
+          <button class="btn sm ghost" id="trimCancelBtn" hidden>Cancel <kbd>Esc</kbd></button>
+          <button class="btn sm danger-ghost" id="segDeleteBtn" hidden>Delete clip</button>
+          <button class="btn sm primary" id="saveClipBtn" disabled>Save clip <kbd>Enter</kbd></button>
+        </div>
+      </main>
+
+      <aside class="lab-side lab-right" aria-label="Labels and annotations">
+        <section class="lab-sec">
+          <div class="lab-sec-head"><h3>Labels</h3><span class="muted">keys 1–9</span></div>
+          <div class="class-list" id="classList"></div>
+          <form class="class-add" id="classAddForm" autocomplete="off">
+            <input class="input sm" id="classAddInput" placeholder="New label, e.g. smoking" maxlength="40" aria-label="New label name">
+            <button class="btn sm" type="submit">Add</button>
+          </form>
+        </section>
+
+        <section class="lab-sec" id="framePanel">
+          <div class="lab-sec-head"><h3>This frame</h3><span class="muted mono" id="frameTitle"></span></div>
+          <p class="lab-hint" id="frameHint"></p>
+          <div class="box-list" id="boxList"></div>
+          <div class="tag-row" id="tagRow"></div>
+          <button class="btn sm full" id="emptyBtn" title="Mark this frame as checked with nothing to box (E)"></button>
+        </section>
+
+        <section class="lab-sec" id="clipPanel">
+          <div class="lab-sec-head"><h3>Clips in this video</h3><span class="muted" id="clipCount"></span><span class="spacer"></span><button class="btn xs ghost" id="newClipBtn" title="Start another clip in this video (N)">+ New clip <kbd>N</kbd></button></div>
+          <div class="seg-list" id="segList"></div>
+        </section>
+
+        <section class="lab-sec">
+          <div class="lab-sec-head"><h3>Annotated frames</h3><span class="muted" id="keyCount"></span>
+            <span class="spacer"></span><span class="muted">[ ]</span></div>
+          <div class="key-list" id="keyList"></div>
+        </section>
+      </aside>
+    </div>
+
+    <div class="lab-welcome" id="welcome" hidden></div>
+  </div>
+
+  <input type="file" id="fileInput" multiple accept="video/*,image/*,.mkv,.avi" hidden>
+  <div class="drop-overlay" id="dropOverlay" hidden><div>Drop videos or images to add them to this project</div></div>
+  <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
+  <dialog class="dialog sm" id="confirmDialog"></dialog>
+  <dialog class="dialog" id="labDialog"></dialog>
+</body>
+</html>

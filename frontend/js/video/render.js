@@ -130,17 +130,19 @@ function drawPerson(ctx, p, X, Y, k) {
 }
 
 function drawSmoker(ctx, p, thr, X, Y, k) {
+  // ok: confirmed smoker (alerting) · hit: over the threshold, not confirmed yet · sm: too small to alert
   const c = p.c || 0;
-  const hit = c >= (thr || 0.74);
-  const color = hit ? '#ef4444' : c >= 0.5 ? '#f59e0b' : '#94a3b8';
+  const hit = p.hit != null ? p.hit : c >= (thr || 0.74);
+  const ok = p.ok != null ? p.ok : hit;
+  const color = ok ? '#ef4444' : hit ? '#f97316' : !p.sm && c >= 0.5 ? '#f59e0b' : '#94a3b8';
   const [x1, y1, x2, y2] = p.b;
   const left = X(x1), top = Y(y1);
   ctx.strokeStyle = color;
-  ctx.lineWidth = (hit ? 3 : 2) * k;
-  if (!hit) ctx.setLineDash([6 * k, 4 * k]);
+  ctx.lineWidth = (ok ? 3 : 2) * k;
+  if (!ok) ctx.setLineDash(p.sm ? [2 * k, 4 * k] : [6 * k, 4 * k]);
   ctx.strokeRect(left, top, X(x2) - left, Y(y2) - top);
   ctx.setLineDash([]);
-  label(ctx, `smoke ${c.toFixed(2)}`, left, top, color, hit ? '#fff' : '#0a0d12', k);
+  label(ctx, `smoke ${c.toFixed(2)}${p.sm ? ' · small' : ''}`, left, top, color, ok ? '#fff' : '#0a0d12', k);
 }
 
 function drawHud(ctx, hud, X, Y, k) {

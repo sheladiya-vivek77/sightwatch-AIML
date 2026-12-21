@@ -11,7 +11,9 @@ Pipeline (identical to the notebook's `score_clip`):
        classifier = logistic regression on the SigLIP image embedding (trained on our crops)
        combined   = (zero-shot + classifier) / 2
   5. Frame score = the most smoking-looking person. One frame every 2 s.
-     Clip / live score = 2-frame rolling mean of the frame scores.
+     Clip score (score_clip, the alert filter) = 2-frame rolling mean of the frame scores.
+     Live cameras and video files instead follow each person and alert only when the same person
+     looks like smoking more than once (smoking_guard/tracking.py).
 
 Thresholds come from the newest bundle's config.json in models/smoking_crop_v*/ (env vars override):
   - v1.1 (current): detector combined >= 0.74, alert filter zero-shot >= 0.65
@@ -24,8 +26,8 @@ Frames are timed by the stream: a video file's own clock (frame number / fps), a
 arrival time. So a file is sampled on the same frames every time it plays.
 
 With a GPU server (gpu_worker/, e.g. on Google Colab) steps 1-4 run there, on every frame it can take
-instead of one every 2 s; scores, thresholds and alerts stay here. Step 5's rule is kept: a frame's
-score is averaged with the frame checked 2 s before it. Frames of 1080p and up travel as the
+instead of one every 2 s; scores, thresholds and alerts stay here. The per-person rule works
+on the stream's clock, so it means the same at any checking rate. Frames of 1080p and up travel as the
 detector-size frame (960 px, what YOLO shrinks them to anyway), then the people's upper-body crops cut
 here from the full-resolution frame: a third of the bytes of the whole frame, the same pixels for the
 models. Cameras and video files get as many frames as the GPU and the link allow, and the video never
@@ -35,7 +37,6 @@ are loaded only if the worker is unreachable (and the fallback is on).
 """
 from __future__ import annotations
 
-import bisect
 import math
 import os
 import time
@@ -48,6 +49,8 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
+
+from .tracking import SmokingRule
 
 log = logging.getLogger(__name__)
 
@@ -480,8 +483,9 @@ class CameraSmokingProcessor:
         self._n = 0
         self._next_t: Optional[float] = None
         self._in_queue: queue.Queue = queue.Queue(maxsize=1)
-        self._zs_hist: deque = deque(maxlen=ROLL)
-        self._cb_hist: deque = deque(maxlen=ROLL)
+        # per-person scores and the alert rule (smoking_guard/tracking.py)
+        self.rule = SmokingRule(COMBO_DETECT, MODEL_DIR)
+        self._alerting = False         # someone in the latest frame is a confirmed smoker
 
         # every frame on the GPU server
         self._dense = False
@@ -489,7 +493,6 @@ class CameraSmokingProcessor:
         self._gen = 0                        # bumped by reset(): answers for older frames are ignored
         self._pending: deque = deque()       # (stream time, frame) not sent yet
         self._inflight: deque = deque()      # _Frame, in the order they were sent
-        self._hist: List[Tuple[float, float, float]] = []   # (t, zs, combo) of scored frames
         self._wake = threading.Event()
         self._share = None                   # requests in flight: this camera's share of the GPU server
 
@@ -533,13 +536,13 @@ class CameraSmokingProcessor:
         """Clear scores, boxes and the alert cooldown (video loop/restart or disable): each play of
         a video file is checked as if it were the first."""
         with self._lock:
-            self._zs_hist.clear(); self._cb_hist.clear()
+            self.rule.reset()
+            self._alerting = False
             self.zs = self.combo = 0.0
             self._people = []
             self._last_hit_ts = 0.0
             self._last_alert_t = -math.inf
             self._next_t = None
-            self._hist = []
             self._shown_t = -math.inf
         with self._dlock:
             self._gen += 1
@@ -559,6 +562,7 @@ class CameraSmokingProcessor:
             "smoking_combo": round(self.combo, 3),
             "smoking_zs": round(self.zs, 3),
             "smoking_threshold": self.threshold,
+            "smoking_rule": self.rule.describe(),
             "smoking_infer_ms": round(self.last_infer_ms),
             "smoking_backend": self.backend if self.enabled else None,
         }
@@ -587,9 +591,13 @@ class CameraSmokingProcessor:
             "ms": round(self.last_infer_ms),
             "err": self.error,
             "be": self.backend,
+            # c: the person's smoothed score; hit: over the threshold; ok: confirmed (alerting);
+            # sm: too small to alert
             "people": [{"b": [round(float(p["box"][0]) * fx, 4), round(float(p["box"][1]) * fy, 4),
                               round(float(p["box"][2]) * fx, 4), round(float(p["box"][3]) * fy, 4)],
-                        "c": round(float(p["combo"]), 3)} for p in people],
+                        "c": round(float(p.get("s", p["combo"])), 3),
+                        "hit": bool(p.get("hit")), "ok": bool(p.get("confirmed")),
+                        "sm": bool(p.get("small"))} for p in people],
         }
 
     # ---------- camera thread side ----------
@@ -666,7 +674,7 @@ class CameraSmokingProcessor:
         for at least FLAG_HOLD_S after the last hit so a short hit is still seen."""
         if not self.enabled:
             return False
-        hold = self._flag_hold_s() if self.combo >= self.threshold else FLAG_HOLD_S
+        hold = self._flag_hold_s() if self._alerting else FLAG_HOLD_S
         return time.time() - self._last_hit_ts < hold
 
     def annotate_frame(self, frame: np.ndarray) -> np.ndarray:
@@ -685,11 +693,13 @@ class CameraSmokingProcessor:
         sx, sy = w / rw, h / rh
         for p in people:
             x1, y1, x2, y2 = p["box"]
-            hit = p["combo"] >= self.threshold
-            color = (0, 0, 255) if hit else (0, 200, 255) if p["combo"] >= 0.5 else (160, 160, 160)
+            c = p.get("s", p["combo"])
+            color = ((0, 0, 255) if p.get("confirmed") else (0, 140, 255) if p.get("hit")
+                     else (160, 160, 160) if p.get("small") or c < 0.5 else (0, 200, 255))
             p1, p2 = (int(x1 * sx), int(y1 * sy)), (int(x2 * sx), int(y2 * sy))
             cv2.rectangle(out, p1, p2, color, max(1, int(2 * scale)))
-            cv2.putText(out, f"smoke {p['combo']:.2f}", (p1[0], max(14, p1[1] - 6)),
+            text = f"smoke {c:.2f}" + (" (small)" if p.get("small") else "")
+            cv2.putText(out, text, (p1[0], max(14, p1[1] - 6)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5 * scale, color, max(1, int(scale)), cv2.LINE_AA)
 
         # Status label: top centre, second row (first row is Vandalism AI)
@@ -777,16 +787,23 @@ class CameraSmokingProcessor:
             self.last_infer_ms = (time.time() - t0) * 1000
             self.checks.add()
             self.progress += 1
-            z, c = frame_scores(people)
-            with self._lock:
-                self._people, self._people_ts = people, time.time()
-                self._people_wh = (frame.shape[1], frame.shape[0])
-                self._zs_hist.append(z); self._cb_hist.append(c)
-                self.zs = float(np.mean(self._zs_hist))
-                self.combo = float(np.mean(self._cb_hist))
-            self.version += 1
-            if self.combo >= self.threshold:
-                self._on_hit(frame, people, ts)
+            self._apply(frame, people, ts)
+
+    def _apply(self, frame: np.ndarray, people: List[Dict], t: float) -> None:
+        """A frame at stream time t was scored: per-person scores and the alert rule."""
+        with self._lock:
+            if t < self._shown_t:                    # an older frame answered late: ignore it
+                return
+            self._shown_t = t
+            self.rule.threshold = self.threshold
+            r = self.rule.update(t, people)
+            self._people, self._people_ts = people, time.time()
+            self._people_wh = (frame.shape[1], frame.shape[0])
+            self.zs, self.combo = r["zs"], r["combo"]
+            self._alerting = bool(r["alert"])
+        self.version += 1
+        if r["alert"]:
+            self._on_hit(frame, people, t, r["alert"])
 
     # ---------- every frame on the GPU server ----------
     def _run_dense(self, gpu, local_ready: bool) -> None:
@@ -798,7 +815,6 @@ class CameraSmokingProcessor:
             self._pending.clear()
             self._dense = True
         with self._lock:
-            self._hist = []
             self._shown_t = -math.inf
         self._share = share("smoke", DENSE_MAX_INFLIGHT)
         self.checks.reset()
@@ -961,35 +977,7 @@ class CameraSmokingProcessor:
         return alive
 
     def _on_dense_frame(self, f: _Frame) -> None:
-        """A frame at stream time t was scored: average it with the frame scored nearest to 2 s
-        before it (the notebook's 2-frame rolling mean, applied at every frame)."""
-        z, c = frame_scores(f.people)
-        with self._lock:
-            hist = self._hist
-            target, best = f.t - EVERY_S, None
-            for ht, hz, hc in reversed(hist):
-                if ht >= f.t:
-                    continue
-                if best is None or abs(ht - target) < abs(best[0] - target):
-                    best = (ht, hz, hc)
-                if ht < target:
-                    break
-            if best is not None and abs(best[0] - target) > EVERY_S:
-                best = None                          # nothing near 2 s before (e.g. after a gap)
-            bisect.insort(hist, (f.t, z, c))
-            while hist and hist[0][0] < hist[-1][0] - 3 * EVERY_S:
-                hist.pop(0)
-            zs = z if best is None else (z + best[1]) / 2
-            combo = c if best is None else (c + best[2]) / 2
-            if f.t < self._shown_t:                  # an older frame answered late: history only
-                return
-            self._shown_t = f.t
-            self._people, self._people_ts = f.people, time.time()
-            self._people_wh = (f.frame.shape[1], f.frame.shape[0])
-            self.zs, self.combo = zs, combo
-        self.version += 1
-        if combo >= self.threshold:
-            self._on_hit(f.frame, f.people, f.t)
+        self._apply(f.frame, f.people, f.t)
 
     def _warn_remote(self, e: Exception):
         now = time.time()
@@ -997,46 +985,72 @@ class CameraSmokingProcessor:
             self._warned_ts = now
             log.warning("[%s] smoking check on the GPU server failed: %s", self.camera_id, e)
 
-    def _on_hit(self, frame: np.ndarray, people: List[Dict], t: float):
-        """t: the frame's stream time (the alert cooldown runs on it, so a video file alerts at the
-        same moments every time it plays)."""
+    def _on_hit(self, frame: np.ndarray, people: List[Dict], t: float, alert: List[Dict]):
+        """alert: the confirmed smokers. t: the frame's stream time (the alert cooldown runs on it,
+        so a video file alerts at the same moments every time it plays).
+        Saves the snapshot with boxes (shown in the console), the untouched frame, and each
+        smoker's upper-body crop exactly as the model saw it: Real / False alarm in the console
+        turns those crops into training data (labeler/feedback.py)."""
         now = time.time()
         self._last_hit_ts = now
         if t - self._last_alert_t < ALERT_COOLDOWN_S:
             return
         self._last_alert_t = t
-        snap = None
+        snap = raw = None
+        crops = []
+        top = max(alert, key=lambda p: p.get("s", p["combo"]))
         try:
             out_dir = ROOT_DIR / "output" / "smoking" / self.camera_id
             out_dir.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(now)) + f"_{int(now * 1000) % 1000:03d}"
             img = frame.copy()
             for p in people:
                 x1, y1, x2, y2 = (int(v) for v in p["box"])
-                cv2.rectangle(img, (x1, y1), (x2, y2), (0, 0, 255) if p["combo"] >= self.threshold else (160, 160, 160), 3)
-            path = out_dir / time.strftime("%Y%m%d_%H%M%S.jpg", time.localtime(now))
+                color = (0, 0, 255) if p.get("confirmed") else (160, 160, 160)
+                cv2.rectangle(img, (x1, y1), (x2, y2), color, 3)
+            path = out_dir / f"{stamp}.jpg"
             cv2.imwrite(str(path), img)
-            snap = str(path.relative_to(ROOT_DIR))
+            snap = str(path.relative_to(ROOT_DIR)).replace("\\", "/")
+            path = out_dir / f"{stamp}_frame.jpg"
+            cv2.imwrite(str(path), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+            raw = str(path.relative_to(ROOT_DIR)).replace("\\", "/")
+            for k, p in enumerate(alert):
+                path = out_dir / f"{stamp}_person{k + 1}.jpg"
+                crop = cv2.cvtColor(upper_body(frame, p["box"]), cv2.COLOR_RGB2BGR)
+                cv2.imwrite(str(path), crop, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                crops.append({"path": str(path.relative_to(ROOT_DIR)).replace("\\", "/"),
+                              "box": [round(float(v), 1) for v in p["box"]],
+                              "score": round(float(p.get("s", p["combo"])), 3), "track": p.get("tid")})
         except Exception:
             log.exception("[%s] could not save smoking snapshot", self.camera_id)
-        alert = {
+        alert_data = {
             "camera_id": self.camera_id,
             "event_id": f"smoke_{self.camera_id}_{int(now * 1000)}",
             "kind": "smoking",
             "severity": "warning",
-            "track_id": None,
+            "track_id": top.get("tid"),
             "ts": now,
             "time_str": time.strftime("%H:%M:%S", time.localtime(now)),
             "details": {
-                "combo": round(self.combo, 3),
-                "zero_shot": round(self.zs, 3),
+                "combo": round(float(top.get("s", top["combo"])), 3),
+                "zero_shot": round(float(top.get("sz", top["zs"])), 3),
                 "threshold": self.threshold,
+                "rule": self.rule.describe(),
                 "people": len(people),
+                "smokers": len(alert),
+                "person_px": int(top["box"][3] - top["box"][1]),
+                "stream_t": round(float(t), 2),
+                "model": MODEL_DIR.name,
+                "backend": self.backend,
                 "snapshot": snap,
+                "frame": raw,
+                "crops": crops,
             },
         }
-        log.warning("[%s] SMOKING detected (combined=%.2f)", self.camera_id, self.combo)
+        log.warning("[%s] SMOKING detected (person %s, score %.2f, %s)", self.camera_id, top.get("tid"),
+                    alert_data["details"]["combo"], self.rule.describe())
         if self.on_alert_callback:
             try:
-                self.on_alert_callback(alert)
+                self.on_alert_callback(alert_data)
             except Exception:
                 log.exception("[%s] smoking alert callback failed", self.camera_id)

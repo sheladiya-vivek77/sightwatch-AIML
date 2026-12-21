@@ -45,6 +45,7 @@ export const api = {
   gpuWorker: (patch) => request('POST', '/api/gpu_worker', patch),
   testAlert: () => request('POST', '/api/test_alert'),
   clearAlerts: () => request('DELETE', '/api/alerts'),
+  reviewAlert: (eventId, verdict) => request('POST', `/api/alerts/${enc(eventId)}/review`, { verdict }),
   system: () => request('GET', '/api/system'),
 };
 

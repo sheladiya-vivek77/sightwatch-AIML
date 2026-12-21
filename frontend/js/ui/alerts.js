@@ -13,6 +13,14 @@ const FILTERS = [
   { id: 'smoking', label: 'Smoking' },
 ];
 
+// Real / False alarm: for AI detections (not tests, not "recovered" notices). Smoking reviews also
+// send the flagged person's crop to the Label studio project "Smoking alert review".
+export function reviewable(a) {
+  return !!a.event_id && !a.test && alertMeta(a).tone !== 'info';
+}
+
+const VERDICT_TEXT = { real: 'Marked real', false: 'Marked false alarm' };
+
 let audioCtx = null;
 
 function unlockAudio() {
@@ -81,8 +89,22 @@ export class Alerts {
       this.renderList();
     });
     this.list.addEventListener('click', (e) => {
+      const rv = e.target.closest('[data-verdict]');
+      if (rv) {
+        e.stopPropagation();
+        const item = rv.closest('[data-key]');
+        const a = store.alerts.find((x) => alertKey(x) === item.dataset.key);
+        if (a) this.review(a, rv.dataset.verdict || null);
+        return;
+      }
       const item = e.target.closest('[data-cam]');
       if (item) this.deps.reveal(item.dataset.cam, { focus: true });
+    });
+    this.list.addEventListener('keydown', (e) => {
+      if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('.alert-item')) {
+        e.preventDefault();
+        this.deps.reveal(e.target.dataset.cam, { focus: true });
+      }
     });
 
     on('alerts', () => {
@@ -90,6 +112,10 @@ export class Alerts {
       this._badge();
     });
     on('alert', (a) => this.onAlert(a));
+    on('alert_update', (a) => {
+      const old = this.list.querySelector(`[data-key="${CSS.escape(alertKey(a))}"]`);
+      if (old) old.replaceWith(this._item(a));
+    });
     setInterval(() => this.isOpen && this._refreshTimes(), 30000);
   }
 
@@ -121,6 +147,25 @@ export class Alerts {
     this.muted = muted;
     prefs.set('muted', muted);
     emit('muted', muted);
+  }
+
+  /** verdict: 'real' | 'false' | null (undo) */
+  async review(a, verdict) {
+    try {
+      const res = await api.reviewAlert(a.event_id, verdict);
+      const rv = res.alert && res.alert.review;
+      if (rv && rv.note) toast({ tone: 'info', title: VERDICT_TEXT[verdict], body: rv.note });
+      else if (verdict && a.kind === 'smoking' && rv && rv.items && rv.items.length) {
+        toast({
+          tone: 'success',
+          title: VERDICT_TEXT[verdict],
+          body: `Added to the Label studio project "Smoking alert review" as ${verdict === 'real' ? 'smoking' : 'not smoking'}.`,
+          timeout: 4000,
+        });
+      }
+    } catch (err) {
+      toast({ tone: 'danger', title: 'Could not save the review', body: err.message });
+    }
   }
 
   async clear() {
@@ -161,6 +206,7 @@ export class Alerts {
       timeout: meta.tone === 'critical' ? 20000 : meta.tone === 'info' ? 4000 : 9000,
       actions: [
         { label: 'View camera', primary: true, onClick: () => this.deps.reveal(a.camera_id, { focus: true }) },
+        ...(reviewable(a) ? [{ label: 'False alarm', onClick: () => this.review(a, 'false') }] : []),
         { label: 'Dismiss' },
       ],
     });
@@ -210,17 +256,27 @@ export class Alerts {
     const cam = store.byId.get(a.camera_id);
     const camName = a.camera_name || (cam && cam.name) || a.camera_id;
     const snap = mediaUrl(a.details && a.details.snapshot);
-    const el = h('button', {
+    const el = h('div', {
       class: `alert-item tone-${meta.tone}${fresh ? ' fresh' : ''}`,
       dataset: { cam: a.camera_id, key: alertKey(a) },
       title: 'Show this camera',
+      role: 'button',
+      tabindex: '0',
     });
+    const v = a.review && a.review.verdict;
+    let review = '';
+    if (reviewable(a)) {
+      review = v
+        ? `<span class="alert-review done"><span class="rv-state rv-${v}">${icon(v === 'real' ? 'check' : 'x', 12)}${VERDICT_TEXT[v]}</span><button class="rv-btn link" data-verdict="" title="Clear this review">Undo</button></span>`
+        : `<span class="alert-review"><button class="rv-btn" data-verdict="real" title="The alert was right">${icon('check', 12)}Real</button><button class="rv-btn" data-verdict="false" title="Nothing happened: teach the model">${icon('x', 12)}False alarm</button></span>`;
+    }
     el.innerHTML = `
       <span class="alert-bar"></span>
       <span class="alert-main">
         <span class="alert-line"><span class="tag tone-${meta.tone}">${esc(meta.label)}${a.test ? ' · test' : ''}</span><span class="alert-time mono" data-ts="${a.ts || ''}">${esc(fmtDateTime(a.ts))}</span></span>
         <span class="alert-cam">${esc(camName)}</span>
         <span class="alert-facts">${esc(alertFacts(a).join(' · '))}</span>
+        ${review}
       </span>
       ${snap ? `<img class="alert-thumb" src="${esc(snap)}" alt="" loading="lazy" onerror="this.remove()">` : ''}`;
     return el;

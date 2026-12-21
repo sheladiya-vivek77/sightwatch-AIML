@@ -8,6 +8,7 @@ config/*.tmp
 # Runtime Data, Uploads & Outputs
 uploads/
 output/
+datasets/
 logs/
 *.log
 *.db
@@ -53,3 +54,14 @@ node_modules/
 Thumbs.db
 .vscode/
 .idea/
+# Videos
+*.mp4
+*.MP4
+*.avi
+*.mov
+*.MOV
+*.mkv
+*.webm
+*.jpg
+*.png
+*.txt

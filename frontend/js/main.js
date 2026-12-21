@@ -50,6 +50,7 @@ const settings = new SettingsPanel($('#settingsPanel'), $('#settingsBtn'), {
 /* ------------------------------------------------------------------ top bar */
 $('#sidebarToggle').innerHTML = icon('sidebar', 18);
 $('#settingsBtn').innerHTML = icon('settings', 18);
+$('#labelLink').innerHTML = `${icon('tag', 15)}<span>Label</span>`;
 $('#alertsBtn').insertAdjacentHTML('afterbegin', icon('bell', 18));
 $('#addCameraBtn').innerHTML = `${icon('plus', 16)}<span>Add camera</span>`;
 $('#pagePrev').innerHTML = icon('chevronLeft', 16);

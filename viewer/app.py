@@ -19,6 +19,7 @@ from dotenv import load_dotenv
 from fall_guard.calibration import CubeCalibration, solve_cube_calibration
 from gpu_worker.client import gpu
 from gpu_worker.protocol import worker_ws_url
+from labeler.router import router as label_router
 from runtime_tuning import ai_threads, boost_current_thread, tune_interpreter
 from .camera_manager import fleet
 from .live import LiveClient, EventsClient, events, hub, json_default
@@ -455,6 +456,37 @@ def clear_alerts():
     return {"status": "ok"}
 
 
+class AlertReview(BaseModel):
+    verdict: Optional[str] = None      # "real" | "false" | None (clear)
+    note: str = ""
+
+
+@app.post("/api/alerts/{event_id}/review")
+def review_alert(event_id: str, body: AlertReview):
+    """Real / False alarm from the console. Smoking alerts also send the flagged person's crop to
+    the Label studio project "Smoking alert review" (labeler/feedback.py)."""
+    from labeler import feedback
+    from labeler.store import LabelError
+
+    alert = next((a for a in reversed(fleet.fall_alerts_history) if a.get("event_id") == event_id), None)
+    if alert is None:
+        raise HTTPException(404, "That alert is no longer in the list (the list is cleared on restart).")
+    try:
+        feedback.review(alert, body.verdict, body.note)
+    except LabelError as e:
+        raise HTTPException(e.status, str(e))
+    events.publish_threadsafe({"t": "alert_update", "alert": alert})
+    return {"status": "ok", "alert": alert}
+
+
+@app.get("/api/alerts/review_stats")
+def alert_review_stats():
+    """Reviewed alerts so far: real / false alarm counts per kind and camera."""
+    from labeler import feedback
+
+    return feedback.stats()
+
+
 @app.post("/api/test_alert")
 def trigger_test_alert():
     cams = list(fleet.cameras.values())
@@ -620,6 +652,7 @@ class RevalidatingStaticFiles(StaticFiles):
         return resp
 
 
+app.include_router(label_router)
 app.mount("/static", RevalidatingStaticFiles(directory=str(STATIC_DIR)), name="static")
 if FRONTEND_DIR.is_dir():
     app.mount("/ui", RevalidatingStaticFiles(directory=str(FRONTEND_DIR)), name="ui")
@@ -631,6 +664,15 @@ def serve_index():
     if index_file.exists():
         return FileResponse(index_file, headers={"Cache-Control": "no-cache"})
     return serve_classic()
+
+
+@app.get("/label")
+def serve_label():
+    """Labelling studio: trim videos, draw boxes, export training datasets."""
+    page = FRONTEND_DIR / "label.html"
+    if not page.exists():
+        raise HTTPException(status_code=404, detail="Labelling studio not installed.")
+    return FileResponse(page, headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/classic")

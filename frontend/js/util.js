@@ -133,7 +133,10 @@ export function alertMeta(a) {
 export function alertFacts(a) {
   const d = a.details || {};
   if (a.kind === 'smoking') {
-    return [`score ${fmt2(d.combo)}`, `zero-shot ${fmt2(d.zero_shot)}`, `threshold ${d.threshold ?? '–'}`];
+    const f = [`score ${fmt2(d.combo)}`, `threshold ${d.threshold ?? '–'}`];
+    if (d.rule) f.push(d.rule);
+    if (d.person_px) f.push(`person ${d.person_px}px`);
+    return f;
   }
   if (a.kind === 'vandalism') {
     return [`p ${fmt2(d.smoothed_p)}`, `threshold ${d.threshold ?? '–'}`];

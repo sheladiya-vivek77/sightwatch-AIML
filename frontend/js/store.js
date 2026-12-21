@@ -70,6 +70,15 @@ export function addAlert(alert) {
   emit('alert', alert);
 }
 
+/** An alert changed on the server (e.g. reviewed as real / false alarm). */
+export function updateAlert(alert) {
+  if (!alert || !alert.event_id) return;
+  const i = store.alerts.findIndex((a) => a.event_id === alert.event_id);
+  if (i < 0) return;
+  store.alerts[i] = alert;
+  emit('alert_update', alert);
+}
+
 export function setOnline(online) {
   if (store.online === online) return;
   store.online = online;

@@ -1,5 +1,5 @@
 // /ws/events: camera list, 1 Hz status and alerts pushed by the server (reconnects automatically).
-import { store, emit, setAlerts, setCameras, setGpu, setOnline, setSettings, setStats, addAlert } from './store.js';
+import { store, emit, setAlerts, setCameras, setGpu, setOnline, setSettings, setStats, addAlert, updateAlert } from './store.js';
 
 let ws = null;
 let retry = 0;
@@ -53,6 +53,9 @@ export function connectEvents() {
         break;
       case 'alert':
         addAlert(m.alert);
+        break;
+      case 'alert_update':
+        updateAlert(m.alert);
         break;
       case 'alerts_cleared':
         setAlerts([]);
